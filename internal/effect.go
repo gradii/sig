@@ -2,15 +2,19 @@ package internal
 
 type EffectNode struct {
 	Consumer
-	fn func()
+	heapEntry heapNode
+	fn        func()
 }
 
 func (r *Runtime) NewEffect(typ EffectType, effect func()) *EffectNode {
 	e := &EffectNode{
 		fn: effect,
 	}
-	e.initConsumer(r, "", true /*allowSignalWrites*/, true /*alwaysLive*/, true /*isEffect*/, typ)
-	e.runEffectFn = e.execute
+	flags := FlagAllowWrites | FlagAlwaysLive | FlagLive | FlagIsEffect
+	if typ == EffectUser {
+		flags |= FlagEffectUser
+	}
+	e.initConsumer(r, "", flags, e, nil)
 
 	if !r.isDisposed() {
 		// Wrap initial synchronous run in NewBatch so any self-writes inside effect()
@@ -21,8 +25,11 @@ func (r *Runtime) NewEffect(typ EffectType, effect func()) *EffectNode {
 	return e
 }
 
-func (e *EffectNode) Type() EffectType {
-	return e.effectType
+func (e *EffectNode) effectType() EffectType {
+	if e.HasFlag(FlagEffectUser) {
+		return EffectUser
+	}
+	return EffectRender
 }
 
 func (e *EffectNode) execute() {
@@ -34,22 +41,16 @@ func (e *EffectNode) execute() {
 		return
 	}
 
-	wasInitialized := e.initialized
+	wasInitialized := e.heapEntry.initialized
 	e.RemoveFlag(FlagDirty)
 	if wasInitialized && !e.pollProducersForChangeLockedOwner() {
 		return
 	}
-	e.initialized = true
+	e.heapEntry.initialized = true
 
 	r.tracker.RunWithConsumer(&e.Consumer, true, func() {
-		if wasInitialized && e.owner != nil {
-			r.tracker.RunUntracked(func() {
-				var firstUnhandled any
-				e.owner.cleanupWith(&firstUnhandled)
-				if firstUnhandled != nil {
-					panic(firstUnhandled)
-				}
-			})
+		if wasInitialized {
+			e.runOwnerCleanups()
 		}
 
 		e.resetBeforeComputation()

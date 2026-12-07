@@ -1,47 +1,29 @@
 package internal
 
-import "fmt"
-
-type valueState uint8
-
-const (
-	stateUnset valueState = iota
-	stateComputing
-	stateValue
-	stateErrored
+import (
+	"fmt"
+	"reflect"
 )
 
 // ComputedNode is a strictly read-only, lazily evaluated memoized derivation node.
 type ComputedNode[T any] struct {
 	Consumer
 
-	value   T
 	err     any
-	state   valueState
+	value   T
 	equal   func(a, b T) bool
 	compute func() T
 }
 
-func NewComputedNode[T any](r *Runtime, compute func() T, equal func(a, b T) bool, debugName string) *ComputedNode[T] {
-	if equal == nil {
-		equal = DefaultEqual[T]()
+func (c *ComputedNode[T]) Init(r *Runtime, compute func() T, equal func(a, b T) bool, debugName string) {
+	flags := FlagUnset
+	if equal == nil && IsStrictlyComparable(reflect.TypeFor[T]()) {
+		flags |= FlagComparable
 	}
-	c := &ComputedNode[T]{
-		state:   stateUnset,
-		equal:   equal,
-		compute: compute,
-	}
-	c.initConsumer(r, debugName, false /*allowSignalWrites*/, false /*alwaysLive*/, false /*isEffect*/, 0)
-	c.mustRecomputeFn = c.mustRecompute
-	c.recomputeValueFn = c.recomputeValue
-	return c
-}
-
-func (c *ComputedNode[T]) mustRecompute() bool {
-	c.valRLock()
-	st := c.state
-	c.valRUnlock()
-	return st == stateUnset || st == stateComputing
+	c.state = stateUnset
+	c.equal = equal
+	c.compute = compute
+	c.initConsumer(r, debugName, flags, nil, c)
 }
 
 func (c *ComputedNode[T]) Read() T {
@@ -61,10 +43,10 @@ func (c *ComputedNode[T]) Read() T {
 }
 
 func (c *ComputedNode[T]) FormatString() string {
-	var val T
-	c.rt.tracker.RunUntracked(func() {
-		val = c.Read()
-	})
+	gid, st := c.rt.tracker.enterUntracked()
+	val := c.Read()
+	c.rt.tracker.leaveUntracked(gid, st)
+
 	if c.debugName != "" {
 		return fmt.Sprintf("[Computed (%s): %v]", c.debugName, val)
 	}
@@ -83,6 +65,7 @@ func (c *ComputedNode[T]) recomputeValue() {
 	oldState := c.state
 	eq := c.equal
 	c.state = stateComputing
+	c.AddFlag(FlagUnset)
 	c.valUnlock()
 
 	var newVal T
@@ -91,15 +74,7 @@ func (c *ComputedNode[T]) recomputeValue() {
 	var caughtErr any
 
 	r.tracker.RunWithConsumer(&c.Consumer, false, func() {
-		if c.owner != nil {
-			r.tracker.RunUntracked(func() {
-				var firstUnhandled any
-				c.owner.cleanupWith(&firstUnhandled)
-				if firstUnhandled != nil {
-					panic(firstUnhandled)
-				}
-			})
-		}
+		c.runOwnerCleanups()
 
 		c.resetBeforeComputation()
 		defer c.finalizeAfterComputation()
@@ -113,9 +88,7 @@ func (c *ComputedNode[T]) recomputeValue() {
 
 		newVal = c.compute()
 		if oldState == stateValue {
-			r.tracker.RunSuspended(func() {
-				wasEqual = eq(oldVal, newVal)
-			})
+			wasEqual = evalNodeEqual(&c.Producer, eq, oldVal, newVal)
 		}
 	})
 
@@ -125,6 +98,7 @@ func (c *ComputedNode[T]) recomputeValue() {
 		c.value = zero
 		c.err = caughtErr
 		c.state = stateErrored
+		c.RemoveFlag(FlagUnset)
 		if oldState == stateValue {
 			c.version++
 		}
@@ -137,6 +111,7 @@ func (c *ComputedNode[T]) recomputeValue() {
 		c.value = oldVal
 		c.err = nil
 		c.state = stateValue
+		c.RemoveFlag(FlagUnset)
 		c.valUnlock()
 		return
 	}
@@ -145,6 +120,7 @@ func (c *ComputedNode[T]) recomputeValue() {
 	c.value = newVal
 	c.err = nil
 	c.state = stateValue
+	c.RemoveFlag(FlagUnset)
 	c.version++
 	c.valUnlock()
 }

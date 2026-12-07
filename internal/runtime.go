@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 )
 
+const maxFlushIterations = 100_000
+
 type RuntimeConfig struct {
 	SingleThreaded bool
 	OnSchedule     func(flush func())
@@ -20,6 +22,7 @@ type scopeState struct {
 	batchDepth        int
 	batchDirty        bool
 	computingStack    []*Consumer
+	stackBuf          [4]*Consumer
 }
 
 type goroutineScope struct {
@@ -27,32 +30,38 @@ type goroutineScope struct {
 	refCount int
 }
 
+var goroutineScopePool = sync.Pool{
+	New: func() any {
+		gs := &goroutineScope{}
+		gs.computingStack = gs.stackBuf[:0]
+		return gs
+	},
+}
+
 type Runtime struct {
+	_     [0]atomic.Uint64
+	epoch uint64 // offset 0 for guaranteed 64-bit atomic alignment on 32-bit targets
+
 	mu             sync.Mutex
 	flushCond      *sync.Cond
+	onSchedule     func(flush func())
+	flushingGID    int64
+	flushEpoch     uint64
+	disposed       uint32
 	singleThreaded bool
 	isDefault      bool
-	onSchedule     func(flush func())
-
-	epochAtom uint64 // accessed atomically in concurrent mode, directly in singleThreaded
-	epochST   uint64
-
-	disposedAtom    atomic.Bool
-	disposed        bool
-	scheduled       bool
-	flushing        bool
-	flushingGID     int64
+	scheduled      bool
+	flushing       bool
 	dispatchPending bool
-	flushEpoch      uint64
 
 	rootOwner *Owner
-	tracker   *Tracker
+	tracker   Tracker
 
-	heap               *PriorityHeap
-	effectQueue        *EffectQueue
-	settledQueue       *SettledQueue
-	userSettledQueue   *SettledQueue
-	renderSettledQueue *SettledQueue
+	heap               PriorityHeap
+	effectQueue        EffectQueue
+	settledQueue       SettledQueue
+	userSettledQueue   SettledQueue
+	renderSettledQueue SettledQueue
 
 	// Used directly without locking or GID lookups when singleThreaded == true.
 	stScope scopeState
@@ -76,18 +85,14 @@ func NewRuntime() *Runtime {
 
 func NewRuntimeWithConfig(cfg RuntimeConfig) *Runtime {
 	r := &Runtime{
-		singleThreaded:     cfg.SingleThreaded,
-		isDefault:          cfg.IsDefault,
-		onSchedule:         cfg.OnSchedule,
-		epochAtom:          1,
-		epochST:            1,
-		heap:               NewHeap(),
-		effectQueue:        NewEffectQueue(),
-		settledQueue:       NewSettledQueue(),
-		userSettledQueue:   NewSettledQueue(),
-		renderSettledQueue: NewSettledQueue(),
+		epoch:          1,
+		singleThreaded: cfg.SingleThreaded,
+		isDefault:      cfg.IsDefault,
+		onSchedule:     cfg.OnSchedule,
 	}
-	r.tracker = &Tracker{rt: r}
+	r.tracker.rt = r
+	r.heap.nodes = r.heap.inlineBuckets[:]
+	r.stScope.computingStack = r.stScope.stackBuf[:0]
 	if !cfg.SingleThreaded {
 		r.flushCond = sync.NewCond(&r.mu)
 	}
@@ -99,17 +104,17 @@ func NewRuntimeWithConfig(cfg RuntimeConfig) *Runtime {
 
 func (r *Runtime) Epoch() uint64 {
 	if r.singleThreaded {
-		return r.epochST
+		return r.epoch
 	}
-	return atomic.LoadUint64(&r.epochAtom)
+	return atomic.LoadUint64(&r.epoch)
 }
 
 func (r *Runtime) IncrementEpoch() uint64 {
 	if r.singleThreaded {
-		r.epochST++
-		return r.epochST
+		r.epoch++
+		return r.epoch
 	}
-	return atomic.AddUint64(&r.epochAtom, 1)
+	return atomic.AddUint64(&r.epoch, 1)
 }
 
 func (r *Runtime) AssertWritesAllowed() {
@@ -119,7 +124,14 @@ func (r *Runtime) AssertWritesAllowed() {
 }
 
 func (r *Runtime) Tracker() *Tracker {
-	return r.tracker
+	return &r.tracker
+}
+
+func (r *Runtime) Untrack(fn func()) {
+	if r.isDisposed() {
+		return
+	}
+	r.tracker.RunUntracked(fn)
 }
 
 func (r *Runtime) lock() {
@@ -136,9 +148,13 @@ func (r *Runtime) unlock() {
 
 func (r *Runtime) isDisposed() bool {
 	if r.singleThreaded {
-		return r.disposed
+		return r.disposed != 0
 	}
-	return r.disposedAtom.Load()
+	return atomic.LoadUint32(&r.disposed) != 0
+}
+
+func (r *Runtime) isDisposedLocked() bool {
+	return r.disposed != 0
 }
 
 func (r *Runtime) IsDisposed() bool {
@@ -160,7 +176,7 @@ func (r *Runtime) enterScope() (int64, *scopeState) {
 	}
 	gs, ok := r.scopes[gid]
 	if !ok {
-		gs = &goroutineScope{}
+		gs = goroutineScopePool.Get().(*goroutineScope)
 		r.scopes[gid] = gs
 		r.activeScopes.Add(1)
 		if len(r.scopes) > r.scopesPeak {
@@ -176,6 +192,7 @@ func (r *Runtime) leaveScope(gid int64) {
 	if r.singleThreaded {
 		return
 	}
+	var recycle *goroutineScope
 	r.scopesMu.Lock()
 	if gs, ok := r.scopes[gid]; ok {
 		gs.refCount--
@@ -186,9 +203,24 @@ func (r *Runtime) leaveScope(gid int64) {
 				r.scopes = nil
 				r.scopesPeak = 0
 			}
+			recycle = gs
 		}
 	}
 	r.scopesMu.Unlock()
+
+	if recycle != nil {
+		recycle.currentOwner = nil
+		recycle.lazyOwnerConsumer = nil
+		recycle.currentConsumer = nil
+		recycle.untrackedDepth = 0
+		recycle.batchDepth = 0
+		recycle.batchDirty = false
+		clear(recycle.computingStack)
+		clear(recycle.stackBuf[:])
+		recycle.computingStack = recycle.stackBuf[:0]
+		recycle.refCount = 0
+		goroutineScopePool.Put(recycle)
+	}
 }
 
 func (r *Runtime) peekScope() *scopeState {
@@ -255,7 +287,7 @@ func (r *Runtime) RootChildrenCount() int {
 // upgrades prod if prod just transitioned from Non-Live to Live (Angular's producerAddLiveConsumer).
 // Caller must hold r.lock().
 func (r *Runtime) producerAddLiveConsumerLocked(prod *Producer, link *DependencyLink) {
-	if link.inLive {
+	if link.isInLiveLocked() {
 		return
 	}
 	wasLive := prod.consumer != nil && prod.consumer.isLiveLocked()
@@ -266,11 +298,12 @@ func (r *Runtime) producerAddLiveConsumerLocked(prod *Producer, link *Dependency
 		tail.nextSub = link
 	} else {
 		prod.consumersHead = link
+		prod.AddFlag(FlagLive)
 	}
 	prod.consumersTail = link
-	link.inLive = true
 
 	if prod.consumer != nil && !wasLive {
+		prod.consumer.AddFlag(FlagLive)
 		for upLink := prod.consumer.producersHead; upLink != nil; upLink = upLink.nextDep {
 			r.producerAddLiveConsumerLocked(upLink.dep, upLink)
 			if h := upLink.dep.GetHeight() + 1; h > prod.consumer.GetHeight() {
@@ -284,7 +317,7 @@ func (r *Runtime) producerAddLiveConsumerLocked(prod *Producer, link *Dependency
 // transitively downgrades the producer if it lost its last live consumer (Angular's producerRemoveLiveConsumerLink).
 // Caller must hold r.lock().
 func (r *Runtime) producerRemoveLiveConsumerLinkLocked(link *DependencyLink) {
-	if !link.inLive {
+	if !link.isInLiveLocked() {
 		return
 	}
 	prod := link.dep
@@ -292,7 +325,6 @@ func (r *Runtime) producerRemoveLiveConsumerLinkLocked(link *DependencyLink) {
 	prevSub := link.prevSub
 	link.nextSub = nil
 	link.prevSub = nil
-	link.inLive = false
 
 	if nextSub != nil {
 		nextSub.prevSub = prevSub
@@ -303,10 +335,12 @@ func (r *Runtime) producerRemoveLiveConsumerLinkLocked(link *DependencyLink) {
 		prevSub.nextSub = nextSub
 	} else {
 		prod.consumersHead = nextSub
+		if nextSub == nil && !prod.HasFlag(FlagAlwaysLive) {
+			prod.RemoveFlag(FlagLive)
+		}
 		if prod.consumer != nil && !prod.consumer.isLiveLocked() {
-			r.heap.Remove(prod.consumer)
 			for upLink := prod.consumer.producersHead; upLink != nil; upLink = upLink.nextDep {
-				if upLink.inLive {
+				if upLink.isInLiveLocked() {
 					r.producerRemoveLiveConsumerLinkLocked(upLink)
 				}
 			}
@@ -341,8 +375,8 @@ func (r *Runtime) propagateSignalChangeLocked(source *Producer) {
 			cur.AddFlag(FlagDirty)
 		}
 
-		if cur.isEffect {
-			r.heap.Insert(cur)
+		if cur.effect != nil {
+			r.heap.Insert(cur.effect)
 			continue
 		}
 
@@ -368,7 +402,9 @@ func (r *Runtime) relaxHeightsLocked(dep *Producer, root *Consumer) bool {
 
 	if root.consumersHead == nil {
 		root.SetHeight(minRootH)
-		r.heap.Rebucket(root, minRootH)
+		if root.effect != nil {
+			r.heap.Rebucket(root.effect, minRootH)
+		}
 		return false
 	}
 
@@ -394,7 +430,9 @@ func (r *Runtime) relaxHeightsLocked(dep *Producer, root *Consumer) bool {
 	}
 
 	root.SetHeight(minRootH)
-	r.heap.Rebucket(root, minRootH)
+	if root.effect != nil {
+		r.heap.Rebucket(root.effect, minRootH)
+	}
 
 	var ready []*Consumer
 	if inDeg[root] == 0 {
@@ -412,7 +450,9 @@ func (r *Runtime) relaxHeightsLocked(dep *Producer, root *Consumer) bool {
 			}
 			if uH+1 > v.GetHeight() {
 				v.SetHeight(uH + 1)
-				r.heap.Rebucket(v, uH+1)
+				if v.effect != nil {
+					r.heap.Rebucket(v.effect, uH+1)
+				}
 			}
 			inDeg[v]--
 			if inDeg[v] == 0 {
@@ -428,7 +468,7 @@ func (r *Runtime) relaxHeightsLocked(dep *Producer, root *Consumer) bool {
 // any live consumers exist.
 func (r *Runtime) NotifySignalWrite(source *Producer) {
 	r.lock()
-	if r.disposed {
+	if r.isDisposedLocked() {
 		r.unlock()
 		return
 	}
@@ -455,7 +495,7 @@ func (r *Runtime) Schedule(force bool) {
 	}
 
 	r.lock()
-	if r.disposed {
+	if r.isDisposedLocked() {
 		r.unlock()
 		return
 	}
@@ -493,10 +533,10 @@ func (r *Runtime) Schedule(force bool) {
 			return
 		}
 		targetEpoch := r.flushEpoch + 1
-		for r.flushing && !r.disposed && r.flushEpoch < targetEpoch {
+		for r.flushing && !r.isDisposedLocked() && r.flushEpoch < targetEpoch {
 			r.flushCond.Wait()
 		}
-		needTakeover := !r.flushing && r.scheduled && !r.disposed
+		needTakeover := !r.flushing && r.scheduled && !r.isDisposedLocked()
 		r.unlock()
 		if needTakeover {
 			r.Flush()
@@ -532,7 +572,7 @@ func (r *Runtime) Flush() {
 	}
 
 	r.lock()
-	if r.disposed {
+	if r.isDisposedLocked() {
 		r.dispatchPending = false
 		r.unlock()
 		return
@@ -543,7 +583,7 @@ func (r *Runtime) Flush() {
 			return
 		}
 		targetEpoch := r.flushEpoch + 1
-		for r.flushing && !r.disposed && r.flushEpoch < targetEpoch {
+		for r.flushing && !r.isDisposedLocked() && r.flushEpoch < targetEpoch {
 			r.flushCond.Wait()
 		}
 		r.unlock()
@@ -579,7 +619,7 @@ func (r *Runtime) Flush() {
 	iterations := 0
 	for {
 		r.lock()
-		if r.disposed {
+		if r.isDisposedLocked() {
 			r.flushing = false
 			r.flushingGID = 0
 			r.flushEpoch++
@@ -614,24 +654,24 @@ func (r *Runtime) Flush() {
 
 		for {
 			r.lock()
-			if r.disposed {
+			if r.isDisposedLocked() {
 				r.unlock()
 				break
 			}
-			node := r.heap.PopMin()
-			if node != nil && !node.HasFlag(FlagDisposed) && !node.inEffectQueue {
-				node.inEffectQueue = true
-				r.effectQueue.Enqueue(node.effectType, node)
+			eff := r.heap.PopMin()
+			if eff != nil && !eff.HasFlag(FlagDisposed) && !eff.heapEntry.inQueue {
+				eff.heapEntry.inQueue = true
+				r.effectQueue.Enqueue(eff.effectType(), eff)
 			}
 			r.unlock()
 
-			if node == nil {
+			if eff == nil {
 				break
 			}
 		}
 
-		r.runEffectPhase(EffectRender, r.renderSettledQueue)
-		r.runEffectPhase(EffectUser, r.userSettledQueue)
+		r.runEffectPhase(EffectRender, &r.renderSettledQueue)
+		r.runEffectPhase(EffectUser, &r.userSettledQueue)
 	}
 
 	if len(settledBatch) > 0 {
@@ -641,7 +681,7 @@ func (r *Runtime) Flush() {
 
 func (r *Runtime) runEffectPhase(typ EffectType, settledQ *SettledQueue) {
 	r.lock()
-	if r.disposed {
+	if r.isDisposedLocked() {
 		r.unlock()
 		return
 	}
@@ -655,20 +695,20 @@ func (r *Runtime) runEffectPhase(typ EffectType, settledQ *SettledQueue) {
 			r.unlock()
 		}()
 
-		for _, consumer := range batch {
+		for _, eff := range batch {
 			r.lock()
-			consumer.inEffectQueue = false
-			disposed := r.disposed || consumer.HasFlag(FlagDisposed)
+			eff.heapEntry.inQueue = false
+			disposed := r.isDisposedLocked() || eff.HasFlag(FlagDisposed)
 			r.unlock()
 			if disposed {
 				continue
 			}
-			consumer.runEffectFn()
+			eff.execute()
 		}
 	}
 
 	r.lock()
-	if r.disposed {
+	if r.isDisposedLocked() {
 		r.unlock()
 		return
 	}
@@ -697,12 +737,15 @@ func (r *Runtime) Dispose() {
 	}
 
 	r.lock()
-	if r.disposed {
+	if r.isDisposedLocked() {
 		r.unlock()
 		return
 	}
-	r.disposed = true
-	r.disposedAtom.Store(true)
+	if r.singleThreaded {
+		r.disposed = 1
+	} else {
+		atomic.StoreUint32(&r.disposed, 1)
+	}
 	r.scheduled = false
 	r.dispatchPending = false
 	r.heap.Clear()
@@ -746,7 +789,7 @@ func (r *Runtime) OnCleanup(fn func()) {
 
 func (r *Runtime) OnSettled(fn func()) {
 	r.lock()
-	if !r.disposed {
+	if !r.isDisposedLocked() {
 		r.settledQueue.Enqueue(fn)
 	}
 	r.unlock()
@@ -754,7 +797,7 @@ func (r *Runtime) OnSettled(fn func()) {
 
 func (r *Runtime) OnUserSettled(fn func()) {
 	r.lock()
-	if !r.disposed {
+	if !r.isDisposedLocked() {
 		r.userSettledQueue.Enqueue(fn)
 	}
 	r.unlock()
@@ -762,7 +805,7 @@ func (r *Runtime) OnUserSettled(fn func()) {
 
 func (r *Runtime) OnRenderSettled(fn func()) {
 	r.lock()
-	if !r.disposed {
+	if !r.isDisposedLocked() {
 		r.renderSettledQueue.Enqueue(fn)
 	}
 	r.unlock()

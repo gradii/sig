@@ -1,6 +1,6 @@
 package internal
 
-type EffectType int
+type EffectType uint8
 
 const (
 	EffectRender EffectType = iota
@@ -10,19 +10,15 @@ const (
 // EffectQueue is a double-buffered, zero-allocation typed queue for scheduled effects.
 // All methods require the caller to hold Runtime.lock().
 type EffectQueue struct {
-	active [2][]*Consumer
-	spare  [2][]*Consumer
+	active [2][]*EffectNode
+	spare  [2][]*EffectNode
 }
 
-func NewEffectQueue() *EffectQueue {
-	return &EffectQueue{}
+func (q *EffectQueue) Enqueue(typ EffectType, e *EffectNode) {
+	q.active[typ] = append(q.active[typ], e)
 }
 
-func (q *EffectQueue) Enqueue(typ EffectType, c *Consumer) {
-	q.active[typ] = append(q.active[typ], c)
-}
-
-func (q *EffectQueue) Take(typ EffectType) []*Consumer {
+func (q *EffectQueue) Take(typ EffectType) []*EffectNode {
 	batch := q.active[typ]
 	if len(batch) == 0 {
 		return nil
@@ -32,7 +28,7 @@ func (q *EffectQueue) Take(typ EffectType) []*Consumer {
 	return batch
 }
 
-func (q *EffectQueue) Recycle(typ EffectType, batch []*Consumer) {
+func (q *EffectQueue) Recycle(typ EffectType, batch []*EffectNode) {
 	clear(batch)
 	if cap(batch) > cap(q.spare[typ]) {
 		q.spare[typ] = batch[:0]
@@ -54,10 +50,6 @@ func (q *EffectQueue) Clear() {
 
 type SettledQueue struct {
 	callbacks []func()
-}
-
-func NewSettledQueue() *SettledQueue {
-	return &SettledQueue{}
 }
 
 func (q *SettledQueue) Enqueue(fn func()) {

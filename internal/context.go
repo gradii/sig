@@ -1,5 +1,9 @@
 package internal
 
+import "sync/atomic"
+
+var nextContextID atomic.Uint64
+
 type Context struct {
 	rt           *Runtime
 	id           uint64
@@ -9,7 +13,7 @@ type Context struct {
 func (r *Runtime) NewContext(defaultValue any) *Context {
 	return &Context{
 		rt:           r,
-		id:           newID(),
+		id:           nextContextID.Add(1),
 		defaultValue: defaultValue,
 	}
 }

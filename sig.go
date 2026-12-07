@@ -19,15 +19,6 @@ type linkedNodeHandle[D any] interface {
 	readonlyReader[D]
 	Write(D)
 	Update(func(D) D)
-	consumerPtr() *internal.Consumer
-}
-
-type linkedNodeAdapter[S, D any] struct {
-	*internal.LinkedSignalNode[S, D]
-}
-
-func (a linkedNodeAdapter[S, D]) consumerPtr() *internal.Consumer {
-	return &a.Consumer
 }
 
 // ReadonlySignal is a read-only view of a writable Signal or LinkedSignal.
@@ -98,9 +89,9 @@ func (r *Runtime) NewSignal[T any](initial T, options ...SignalOptions[T]) *Sign
 	if len(options) > 0 {
 		opts = options[0]
 	}
-	return &Signal[T]{
-		node: internal.NewSignalNode(r.rt, initial, opts.Predicate, opts.DebugName),
-	}
+	s := &Signal[T]{}
+	s.node.Init(r.rt, initial, opts.Predicate, opts.DebugName)
+	return s
 }
 
 // NewComputed creates a strictly read-only, lazily evaluated derived signal bound to this Runtime.
@@ -109,9 +100,9 @@ func (r *Runtime) NewComputed[T any](compute func() T, options ...SignalOptions[
 	if len(options) > 0 {
 		opts = options[0]
 	}
-	return &Computed[T]{
-		node: internal.NewComputedNode(r.rt, compute, opts.Predicate, opts.DebugName),
-	}
+	c := &Computed[T]{}
+	c.node.Init(r.rt, compute, opts.Predicate, opts.DebugName)
+	return c
 }
 
 // NewLinkedSignal creates a writable derived signal whose value automatically resets whenever
@@ -129,9 +120,7 @@ func (r *Runtime) NewLinkedSignal[T any](compute func() T, options ...LinkedSign
 		opts.DebugName,
 		opts.Set,
 	)
-	return &LinkedSignal[T]{
-		node: linkedNodeAdapter[T, T]{node},
-	}
+	return &LinkedSignal[T]{node: node}
 }
 
 // NewLinkedSignalWithPrev creates a writable derived signal from an explicit source function and
@@ -159,9 +148,7 @@ func (r *Runtime) NewLinkedSignalWithPrev[S, D any](
 		opts.DebugName,
 		opts.Set,
 	)
-	return &LinkedSignal[D]{
-		node: linkedNodeAdapter[S, D]{node},
-	}
+	return &LinkedSignal[D]{node: node}
 }
 
 // NewBatch batches multiple signal writes on this Runtime into a single flush cycle.
@@ -244,7 +231,7 @@ type LinkedPrevious[S, D any] struct {
 }
 
 type Signal[T any] struct {
-	node *internal.SignalNode[T]
+	node internal.SignalNode[T]
 }
 
 // NewSignal creates a read/write signal on the default Runtime.
@@ -269,7 +256,7 @@ func (s *Signal[T]) Update(updater func(prev T) T) {
 
 // AsReadonly returns a read-only projection of this signal.
 func (s *Signal[T]) AsReadonly() *ReadonlySignal[T] {
-	return &ReadonlySignal[T]{reader: s.node}
+	return &ReadonlySignal[T]{reader: &s.node}
 }
 
 // String formats the current signal value and optional DebugName.
@@ -279,7 +266,7 @@ func (s *Signal[T]) String() string {
 
 // Computed is a strictly read-only, lazily evaluated memoized signal.
 type Computed[T any] struct {
-	node *internal.ComputedNode[T]
+	node internal.ComputedNode[T]
 }
 
 // NewComputed creates a derived memoized signal on the default Runtime.

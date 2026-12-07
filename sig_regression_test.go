@@ -7,7 +7,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
+	"github.com/AnatoleLucet/sig/internal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1157,7 +1159,178 @@ func TestRegression_ExplicitRuntimeAndOnSchedule(t *testing.T) {
 	})
 }
 
-// 9. Benchmarks verifying 0-reflection, 0-allocation steady-state hot path.
+// 9. Phase 3 Review Regressions: mid-computation epoch bump dedup (R1), lock-free concurrent
+// Computed reads (R2), LinkedSignal concurrent manual-write vs upstream-write race (R3),
+// compact struct memory footprint (M1-M5), and concurrent/construction zero-alloc hot paths (A1-A4).
+func TestRegression_Phase3ReviewFixesAndMemoryFootprint(t *testing.T) {
+	t.Run("R1: mid-computation epoch bump during alternating reads (a, b, a) never leaks duplicate links", func(t *testing.T) {
+		rt := NewRuntime()
+		defer rt.Dispose()
+
+		a := rt.NewSignal(1)
+		b := rt.NewSignal(10)
+		unrelated := rt.NewSignal(0)
+
+		comp := rt.NewComputed(func() int {
+			v1 := a.Read()
+			v2 := b.Read()
+			// Simulate concurrent goroutine bumping Runtime.epoch mid-computation before re-reading a.
+			done := make(chan struct{})
+			go func() {
+				unrelated.Write(unrelated.Read() + 1)
+				close(done)
+			}()
+			<-done
+			v3 := a.Read()
+			return v1 + v2 + v3
+		})
+
+		var sink int
+		rt.NewEffect(func() {
+			sink = comp.Read()
+		})
+		assert.Equal(t, 12, sink)
+
+		for i := 2; i <= 25; i++ {
+			a.Write(i)
+			assert.Equal(t, i*2+10, sink)
+
+			depCount := 0
+			for range comp.node.Deps() {
+				depCount++
+			}
+			assert.Equal(t, 2, depCount, "Computed deps must stay strictly deduplicated at 2")
+
+			liveSubCount := 0
+			for range a.node.LiveSubs() {
+				liveSubCount++
+			}
+			assert.Equal(t, 1, liveSubCount, "Signal a must have strictly 1 live subscriber link")
+		}
+	})
+
+	t.Run("R2: high-concurrency clean Computed.Read works lock-free across Live and Non-Live nodes", func(t *testing.T) {
+		rt := NewRuntime()
+		defer rt.Dispose()
+
+		src := rt.NewSignal(21)
+		nonLive := rt.NewComputed(func() int { return src.Read() * 2 })
+		live := rt.NewComputed(func() int { return src.Read() * 3 })
+
+		var observed int
+		rt.NewEffect(func() {
+			observed = live.Read()
+		})
+		assert.Equal(t, 63, observed)
+		assert.Equal(t, 42, nonLive.Read())
+
+		var wg sync.WaitGroup
+		for range 16 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 2000 {
+					if v := nonLive.Read(); v != 42 {
+						t.Errorf("unexpected nonLive value: %d", v)
+						return
+					}
+					if v := live.Read(); v != 63 {
+						t.Errorf("unexpected live value: %d", v)
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	})
+
+	t.Run("R3: concurrent LinkedSignal.Write and upstream Signal.Write converge without lost dirty state", func(t *testing.T) {
+		for _, withEffect := range []bool{false, true} {
+			rt := NewRuntime()
+			src := rt.NewSignal(0)
+			ls := rt.NewLinkedSignal(func() int {
+				return src.Read() * 10
+			})
+
+			var lastObserved atomic.Int64
+			if withEffect {
+				rt.NewEffect(func() {
+					lastObserved.Store(int64(ls.Read()))
+				})
+			}
+
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				for i := 1; i <= 300; i++ {
+					src.Write(i)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				for i := 1; i <= 300; i++ {
+					ls.Write(-i)
+				}
+			}()
+			wg.Wait()
+
+			// A final upstream write after manual writes settle must always win and reset LinkedSignal.
+			src.Write(999)
+			assert.Equal(t, 9990, ls.Read())
+			if withEffect {
+				assert.Equal(t, int64(9990), lastObserved.Load())
+			}
+			rt.Dispose()
+		}
+	})
+
+	t.Run("M1-M5: compact 64-bit struct sizes do not regress", func(t *testing.T) {
+		if unsafe.Sizeof(uintptr(0)) != 8 {
+			t.Skip("64-bit struct size assertions only")
+		}
+		assert.LessOrEqual(t, unsafe.Sizeof(internal.DependencyLink{}), uintptr(48))
+		assert.LessOrEqual(t, unsafe.Sizeof(internal.Producer{}), uintptr(88))
+		assert.LessOrEqual(t, unsafe.Sizeof(internal.Consumer{}), uintptr(304))
+		assert.LessOrEqual(t, unsafe.Sizeof(internal.Owner{}), uintptr(168))
+		assert.LessOrEqual(t, unsafe.Sizeof(Signal[int]{}), uintptr(104))
+		assert.LessOrEqual(t, unsafe.Sizeof(Computed[int]{}), uintptr(344))
+	})
+
+	t.Run("A1-A3: single-alloc construction and 0-alloc steady-state concurrent Signal+Computed update", func(t *testing.T) {
+		rt := NewRuntime()
+		defer rt.Dispose()
+
+		sigAllocs := testing.AllocsPerRun(200, func() {
+			_ = rt.NewSignal(42)
+		})
+		assert.Equal(t, 1.0, sigAllocs, "NewSignal must allocate strictly 1 heap object")
+
+		statelessCompute := func() int { return 1 }
+		compAllocs := testing.AllocsPerRun(200, func() {
+			_ = rt.NewComputed(statelessCompute)
+		})
+		assert.Equal(t, 1.0, compAllocs, "NewComputed must allocate strictly 1 heap object (0 method-value closures)")
+
+		s := rt.NewSignal(0)
+		c := rt.NewComputed(func() int { return s.Read() * 2 })
+		_ = c.Read()
+
+		step := 1
+		steadyAllocs := testing.AllocsPerRun(500, func() {
+			step++
+			s.Write(step)
+			_ = c.Read()
+		})
+		if runtime.GOARCH != "wasm" {
+			// On native targets goid.Get() is 0-alloc assembly; on wasm getGID() uses runtime.Stack.
+			assert.Equal(t, 0.0, steadyAllocs, "concurrent Runtime steady-state Write+Computed.Read must be 0 allocs/op")
+		}
+		assert.Equal(t, step*2, c.Read())
+	})
+}
+
+// 10. Benchmarks verifying 0-reflection, 0-allocation steady-state hot path.
 func BenchmarkSignalWriteComparable(b *testing.B) {
 	rt := NewRuntime()
 	defer rt.Dispose()
@@ -1188,4 +1361,27 @@ func BenchmarkSingleThreadedSignalWrite(b *testing.B) {
 		s.Write(i)
 		_ = c.Read()
 	}
+}
+
+func BenchmarkConcurrentCleanComputedRead(b *testing.B) {
+	rt := NewRuntime()
+	defer rt.Dispose()
+
+	s := rt.NewSignal(21)
+	c := rt.NewComputed(func() int { return s.Read() * 2 })
+	var sink int
+	rt.NewEffect(func() {
+		sink = c.Read()
+	})
+	_ = sink
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if c.Read() != 42 {
+				b.Fatal("unexpected value")
+			}
+		}
+	})
 }

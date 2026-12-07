@@ -1,6 +1,9 @@
 package internal
 
-import "fmt"
+import (
+	"fmt"
+	"reflect"
+)
 
 type LinkedComputeFn[S, D any] func(src S, prevSrc S, prevVal D, hasPrev bool) D
 
@@ -9,10 +12,9 @@ type LinkedComputeFn[S, D any] func(src S, prevSrc S, prevVal D, hasPrev bool) D
 type LinkedSignalNode[S, D any] struct {
 	Consumer
 
+	err         any
 	sourceValue S
 	value       D
-	err         any
-	state       valueState
 
 	source    func() S
 	compute   LinkedComputeFn[S, D]
@@ -28,27 +30,19 @@ func NewLinkedSignalNode[S, D any](
 	debugName string,
 	customSet func(val D, rawSet func(D)),
 ) *LinkedSignalNode[S, D] {
-	if equal == nil {
-		equal = DefaultEqual[D]()
+	flags := FlagUnset
+	if equal == nil && IsStrictlyComparable(reflect.TypeFor[D]()) {
+		flags |= FlagComparable
 	}
 	l := &LinkedSignalNode[S, D]{
-		state:     stateUnset,
 		source:    source,
 		compute:   compute,
 		equal:     equal,
 		customSet: customSet,
 	}
-	l.initConsumer(r, debugName, false /*allowSignalWrites*/, false /*alwaysLive*/, false /*isEffect*/, 0)
-	l.mustRecomputeFn = l.mustRecompute
-	l.recomputeValueFn = l.recomputeValue
+	l.state = stateUnset
+	l.initConsumer(r, debugName, flags, nil, l)
 	return l
-}
-
-func (l *LinkedSignalNode[S, D]) mustRecompute() bool {
-	l.valRLock()
-	st := l.state
-	l.valRUnlock()
-	return st == stateUnset || st == stateComputing
 }
 
 func (l *LinkedSignalNode[S, D]) Read() D {
@@ -89,9 +83,23 @@ func (l *LinkedSignalNode[S, D]) RawWrite(newValue D) {
 	}
 
 	// Capture initial dependencies or acknowledge pending upstream changes before overriding.
-	r.tracker.RunUntracked(l.updateValueVersion)
+	gid, st := r.tracker.enterUntracked()
+	l.updateValueVersion()
+	r.tracker.leaveUntracked(gid, st)
+
+	l.run.lock(r.singleThreaded)
+	if r.isDisposed() || l.HasFlag(FlagDisposed) {
+		l.run.unlock(r.singleThreaded)
+		return
+	}
+
+	r.lock()
+	startGen := l.dirtyGen
+	cleanEpoch := r.Epoch()
+	r.unlock()
 
 	changed := false
+	targetEpoch := cleanEpoch
 	for {
 		l.valRLock()
 		oldState := l.state
@@ -101,12 +109,9 @@ func (l *LinkedSignalNode[S, D]) RawWrite(newValue D) {
 		l.valRUnlock()
 
 		if oldState == stateValue {
-			var isEqual bool
-			r.tracker.RunSuspended(func() {
-				isEqual = eq(oldVal, newValue)
-			})
-			if isEqual {
-				l.markCleanAfterManualWrite()
+			if evalNodeEqual(&l.Producer, eq, oldVal, newValue) {
+				l.markCleanAfterManualWrite(startGen, cleanEpoch, cleanEpoch)
+				l.run.unlock(r.singleThreaded)
 				return
 			}
 		}
@@ -116,8 +121,9 @@ func (l *LinkedSignalNode[S, D]) RawWrite(newValue D) {
 			l.value = newValue
 			l.err = nil
 			l.state = stateValue
+			l.RemoveFlag(FlagUnset)
 			l.version++
-			r.IncrementEpoch()
+			targetEpoch = r.IncrementEpoch()
 			changed = true
 			l.valUnlock()
 			break
@@ -125,17 +131,23 @@ func (l *LinkedSignalNode[S, D]) RawWrite(newValue D) {
 		l.valUnlock()
 	}
 
-	l.markCleanAfterManualWrite()
+	l.markCleanAfterManualWrite(startGen, cleanEpoch, targetEpoch)
+	l.run.unlock(r.singleThreaded)
+
 	if changed {
 		r.NotifySignalWrite(&l.Producer)
 	}
 }
 
-func (l *LinkedSignalNode[S, D]) markCleanAfterManualWrite() {
+func (l *LinkedSignalNode[S, D]) markCleanAfterManualWrite(startGen, cleanEpoch, targetEpoch uint64) {
 	r := l.rt
 	r.lock()
-	l.RemoveFlag(FlagDirty)
-	l.setLastCleanEpoch(r.Epoch())
+	if l.dirtyGen == startGen {
+		l.RemoveFlag(FlagDirty)
+		if targetEpoch == cleanEpoch || targetEpoch == cleanEpoch+1 {
+			l.setLastCleanEpoch(targetEpoch)
+		}
+	}
 	r.unlock()
 }
 
@@ -146,7 +158,9 @@ func (l *LinkedSignalNode[S, D]) Update(updater func(D) D) {
 		return
 	}
 
-	r.tracker.RunUntracked(l.updateValueVersion)
+	gid, sc := r.tracker.enterUntracked()
+	l.updateValueVersion()
+	r.tracker.leaveUntracked(gid, sc)
 
 	l.valRLock()
 	st := l.state
@@ -158,10 +172,9 @@ func (l *LinkedSignalNode[S, D]) Update(updater func(D) D) {
 		panic(err)
 	}
 
-	var next D
-	r.tracker.RunUntracked(func() {
-		next = updater(curr)
-	})
+	gid2, sc2 := r.tracker.enterUntracked()
+	next := updater(curr)
+	r.tracker.leaveUntracked(gid2, sc2)
 
 	if l.customSet != nil {
 		l.customSet(next, l.RawWrite)
@@ -171,10 +184,10 @@ func (l *LinkedSignalNode[S, D]) Update(updater func(D) D) {
 }
 
 func (l *LinkedSignalNode[S, D]) FormatString() string {
-	var val D
-	l.rt.tracker.RunUntracked(func() {
-		val = l.Read()
-	})
+	gid, st := l.rt.tracker.enterUntracked()
+	val := l.Read()
+	l.rt.tracker.leaveUntracked(gid, st)
+
 	if l.debugName != "" {
 		return fmt.Sprintf("[LinkedSignal (%s): %v]", l.debugName, val)
 	}
@@ -194,6 +207,7 @@ func (l *LinkedSignalNode[S, D]) recomputeValue() {
 	oldState := l.state
 	eq := l.equal
 	l.state = stateComputing
+	l.AddFlag(FlagUnset)
 	l.valUnlock()
 
 	oldValid := oldState == stateValue
@@ -204,15 +218,7 @@ func (l *LinkedSignalNode[S, D]) recomputeValue() {
 	var caughtErr any
 
 	r.tracker.RunWithConsumer(&l.Consumer, false, func() {
-		if l.owner != nil {
-			r.tracker.RunUntracked(func() {
-				var firstUnhandled any
-				l.owner.cleanupWith(&firstUnhandled)
-				if firstUnhandled != nil {
-					panic(firstUnhandled)
-				}
-			})
-		}
+		l.runOwnerCleanups()
 
 		l.resetBeforeComputation()
 		defer l.finalizeAfterComputation()
@@ -227,9 +233,7 @@ func (l *LinkedSignalNode[S, D]) recomputeValue() {
 		newSrc = l.source()
 		newVal = l.compute(newSrc, oldSrc, oldVal, oldValid)
 		if oldValid {
-			r.tracker.RunSuspended(func() {
-				wasEqual = eq(oldVal, newVal)
-			})
+			wasEqual = evalNodeEqual(&l.Producer, eq, oldVal, newVal)
 		}
 	})
 
@@ -239,6 +243,7 @@ func (l *LinkedSignalNode[S, D]) recomputeValue() {
 		l.value = zeroD
 		l.err = caughtErr
 		l.state = stateErrored
+		l.RemoveFlag(FlagUnset)
 		if oldValid {
 			l.version++
 		}
@@ -252,6 +257,7 @@ func (l *LinkedSignalNode[S, D]) recomputeValue() {
 		l.value = oldVal
 		l.err = nil
 		l.state = stateValue
+		l.RemoveFlag(FlagUnset)
 		l.valUnlock()
 		return
 	}
@@ -261,6 +267,7 @@ func (l *LinkedSignalNode[S, D]) recomputeValue() {
 	l.value = newVal
 	l.err = nil
 	l.state = stateValue
+	l.RemoveFlag(FlagUnset)
 	l.version++
 	l.valUnlock()
 }

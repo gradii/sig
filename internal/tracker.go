@@ -4,14 +4,6 @@ type Tracker struct {
 	rt *Runtime
 }
 
-func (t *Tracker) IsTracking() bool {
-	st := t.rt.peekScope()
-	if st == nil {
-		return true
-	}
-	return st.untrackedDepth == 0
-}
-
 // UpdatesAllowed reports whether signal writes are allowed in the current execution context
 // (Angular's producerUpdatesAllowed in graph.ts).
 func (t *Tracker) UpdatesAllowed() bool {
@@ -19,7 +11,7 @@ func (t *Tracker) UpdatesAllowed() bool {
 	if st == nil || st.currentConsumer == nil {
 		return true
 	}
-	return st.currentConsumer.allowSignalWrites
+	return st.currentConsumer.HasFlag(FlagAllowWrites)
 }
 
 // CurrentOwnerForLookup returns the closest enclosing Owner without forcing lazy Owner allocation
@@ -144,15 +136,20 @@ func (t *Tracker) RunWithConsumer(node *Consumer, recoverViaOwner bool, fn func(
 	fn()
 }
 
-func (t *Tracker) RunUntracked(fn func()) {
+func (t *Tracker) enterUntracked() (int64, *scopeState) {
 	gid, st := t.rt.enterScope()
-	defer t.rt.leaveScope(gid)
-
 	st.untrackedDepth++
-	defer func() {
-		st.untrackedDepth--
-	}()
+	return gid, st
+}
 
+func (t *Tracker) leaveUntracked(gid int64, st *scopeState) {
+	st.untrackedDepth--
+	t.rt.leaveScope(gid)
+}
+
+func (t *Tracker) RunUntracked(fn func()) {
+	gid, st := t.enterUntracked()
+	defer t.leaveUntracked(gid, st)
 	fn()
 }
 
@@ -182,4 +179,31 @@ func (t *Tracker) RunSuspended(fn func()) {
 	}()
 
 	fn()
+}
+
+// evalEqualSuspended evaluates eq(a, b) with active consumer and dependency tracking suspended,
+// avoiding closure creation on the Signal.Write / Computed / LinkedSignal hot paths.
+func evalEqualSuspended[T any](t *Tracker, eq func(a, b T) bool, a, b T) bool {
+	st := t.rt.peekScope()
+	if st == nil || (st.currentOwner == nil && st.lazyOwnerConsumer == nil && st.currentConsumer == nil) {
+		return eq(a, b)
+	}
+
+	prevOwner := st.currentOwner
+	prevLazy := st.lazyOwnerConsumer
+	prevConsumer := st.currentConsumer
+	prevUntracked := st.untrackedDepth
+
+	st.currentOwner = nil
+	st.lazyOwnerConsumer = nil
+	st.currentConsumer = nil
+	st.untrackedDepth++
+	defer func() {
+		st.currentOwner = prevOwner
+		st.lazyOwnerConsumer = prevLazy
+		st.currentConsumer = prevConsumer
+		st.untrackedDepth = prevUntracked
+	}()
+
+	return eq(a, b)
 }

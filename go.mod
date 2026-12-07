@@ -1,4 +1,4 @@
-module github.com/AnatoleLucet/sig
+module github.com/gradii/sig
 
 go 1.27
 

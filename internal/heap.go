@@ -1,27 +1,23 @@
 package internal
 
 type heapNode struct {
-	consumer *Consumer
-	bucket   int
-	inHeap   bool
-
-	next *heapNode
-	prev *heapNode
+	effect      *EffectNode
+	next        *heapNode
+	prev        *heapNode
+	bucket      int32
+	inHeap      bool
+	inQueue     bool
+	initialized bool
 }
 
 // PriorityHeap is a zero-allocation intrusive bucket priority queue ordered by topological height.
-// All methods require the caller to hold Runtime.lock().
+// Only EffectNodes enter PriorityHeap. All methods require the caller to hold Runtime.lock().
 type PriorityHeap struct {
-	min   int
-	max   int
-	size  int
-	nodes []*heapNode
-}
-
-func NewHeap() *PriorityHeap {
-	return &PriorityHeap{
-		nodes: make([]*heapNode, 16),
-	}
+	min           int
+	max           int
+	size          int
+	nodes         []*heapNode
+	inlineBuckets [16]*heapNode
 }
 
 func (h *PriorityHeap) Len() int {
@@ -29,13 +25,13 @@ func (h *PriorityHeap) Len() int {
 }
 
 func (h *PriorityHeap) ensureCapacity(bucket int) {
+	if len(h.nodes) == 0 {
+		h.nodes = h.inlineBuckets[:]
+	}
 	if bucket < len(h.nodes) {
 		return
 	}
 	newCap := len(h.nodes)
-	if newCap < 16 {
-		newCap = 16
-	}
 	for newCap <= bucket {
 		newCap *= 2
 	}
@@ -46,7 +42,7 @@ func (h *PriorityHeap) ensureCapacity(bucket int) {
 
 func (h *PriorityHeap) insertBucket(entry *heapNode, bucket int) {
 	h.ensureCapacity(bucket)
-	entry.bucket = bucket
+	entry.bucket = int32(bucket)
 	entry.inHeap = true
 
 	if h.nodes[bucket] == nil {
@@ -78,7 +74,7 @@ func (h *PriorityHeap) insertBucket(entry *heapNode, bucket int) {
 }
 
 func (h *PriorityHeap) unlinkBucket(entry *heapNode) {
-	bucket := entry.bucket
+	bucket := int(entry.bucket)
 	head := h.nodes[bucket]
 
 	if entry.prev == entry {
@@ -107,47 +103,44 @@ func (h *PriorityHeap) unlinkBucket(entry *heapNode) {
 	}
 }
 
-func (h *PriorityHeap) Insert(c *Consumer) {
-	if c.HasFlag(FlagDisposed) {
+func (h *PriorityHeap) Insert(e *EffectNode) {
+	if e.HasFlag(FlagDisposed) {
 		return
 	}
-	entry := &c.heapEntry
+	entry := &e.heapEntry
 	if entry.inHeap {
 		return
 	}
-	entry.consumer = c
-	c.AddFlag(FlagInHeap)
-	h.insertBucket(entry, c.GetHeight())
+	entry.effect = e
+	h.insertBucket(entry, e.GetHeight())
 }
 
-func (h *PriorityHeap) Rebucket(c *Consumer, newBucket int) {
-	entry := &c.heapEntry
-	if !entry.inHeap || entry.bucket == newBucket {
+func (h *PriorityHeap) Rebucket(e *EffectNode, newBucket int) {
+	entry := &e.heapEntry
+	if !entry.inHeap || int(entry.bucket) == newBucket {
 		return
 	}
 	h.unlinkBucket(entry)
 	h.insertBucket(entry, newBucket)
 }
 
-func (h *PriorityHeap) Remove(c *Consumer) {
-	entry := &c.heapEntry
+func (h *PriorityHeap) Remove(e *EffectNode) {
+	entry := &e.heapEntry
 	if !entry.inHeap {
-		c.RemoveFlag(FlagInHeap)
 		return
 	}
-	c.RemoveFlag(FlagInHeap)
 	h.unlinkBucket(entry)
 }
 
-func (h *PriorityHeap) PopMin() *Consumer {
+func (h *PriorityHeap) PopMin() *EffectNode {
 	if h.size == 0 {
 		return nil
 	}
 	for h.min <= h.max {
 		if entry := h.nodes[h.min]; entry != nil {
-			c := entry.consumer
-			h.Remove(c)
-			return c
+			e := entry.effect
+			h.unlinkBucket(entry)
+			return e
 		}
 		h.min++
 	}
@@ -161,9 +154,6 @@ func (h *PriorityHeap) Clear() {
 	for i := h.min; i <= h.max; i++ {
 		for entry := h.nodes[i]; entry != nil; {
 			next := entry.next
-			if entry.consumer != nil {
-				entry.consumer.RemoveFlag(FlagInHeap)
-			}
 			entry.prev = nil
 			entry.next = nil
 			entry.inHeap = false

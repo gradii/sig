@@ -11,16 +11,14 @@ type SignalNode[T any] struct {
 	equal func(a, b T) bool
 }
 
-func NewSignalNode[T any](r *Runtime, initial T, equal func(a, b T) bool, debugName string) *SignalNode[T] {
-	if equal == nil {
-		equal = DefaultEqual[T]()
+func (s *SignalNode[T]) Init(r *Runtime, initial T, equal func(a, b T) bool, debugName string) {
+	flags := FlagNone
+	if equal == nil && IsStrictlyComparable(reflect.TypeFor[T]()) {
+		flags = FlagComparable
 	}
-	s := &SignalNode[T]{
-		value: initial,
-		equal: equal,
-	}
-	s.initProducer(r, debugName, nil)
-	return s
+	s.value = initial
+	s.equal = equal
+	s.initProducer(r, debugName, nil, flags)
 }
 
 func (s *SignalNode[T]) Read() T {
@@ -49,11 +47,7 @@ func (s *SignalNode[T]) Write(v T) {
 		eq := s.equal
 		s.valRUnlock()
 
-		var isEqual bool
-		r.tracker.RunSuspended(func() {
-			isEqual = eq(oldVal, v)
-		})
-		if isEqual {
+		if evalNodeEqual(&s.Producer, eq, oldVal, v) {
 			return
 		}
 
@@ -78,10 +72,10 @@ func (s *SignalNode[T]) Update(updater func(T) T) {
 		return
 	}
 
-	var next T
-	r.tracker.RunUntracked(func() {
-		next = updater(s.Peek())
-	})
+	gid, st := r.tracker.enterUntracked()
+	next := updater(s.Peek())
+	r.tracker.leaveUntracked(gid, st)
+
 	s.Write(next)
 }
 
@@ -93,19 +87,14 @@ func (s *SignalNode[T]) FormatString() string {
 	return fmt.Sprintf("[Signal: %v]", v)
 }
 
-func EqualComparable[T any](a, b T) bool {
-	return any(a) == any(b)
-}
-
-func EqualFallback[T any](a, b T) bool {
-	return DefaultPredicate(a, b)
-}
-
-func DefaultEqual[T any]() func(a, b T) bool {
-	if IsStrictlyComparable(reflect.TypeFor[T]()) {
-		return EqualComparable[T]
+func evalNodeEqual[T any](p *Producer, eq func(a, b T) bool, a, b T) bool {
+	if eq != nil {
+		return evalEqualSuspended(&p.rt.tracker, eq, a, b)
 	}
-	return EqualFallback[T]
+	if p.HasFlag(FlagComparable) {
+		return any(a) == any(b)
+	}
+	return DefaultPredicate(a, b)
 }
 
 // IsStrictlyComparable reports whether values of type t can always be compared with `==`

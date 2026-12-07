@@ -63,20 +63,20 @@ type Owner struct {
 	mu  sync.RWMutex
 	run reentrantMutex
 
-	disposed   bool
-	isComputed bool
+	disposed        bool
+	isConsumerOwner bool
+	attached        bool // guarded exclusively by parent.mu
 
-	cleanups         []func()
-	errorListeners   []func(any)
-	disposeListeners []func()
-	context          map[uint64]any // lazily allocated on first setContext
+	consumer       *Consumer
+	cleanups       []func()
+	errorListeners []func(any)
+	context        map[uint64]any // lazily allocated on first setContext
 
 	// parent is set once at construction and never mutated, allowing lock-free
 	// ancestor walks in recover() and Context.Value().
 	parent *Owner
 
-	// attached, prevSibling, and nextSibling are guarded exclusively by parent.mu.
-	attached    bool
+	// prevSibling and nextSibling are guarded exclusively by parent.mu.
 	prevSibling *Owner
 	nextSibling *Owner
 
@@ -88,16 +88,27 @@ func newRootOwner(r *Runtime) *Owner {
 	return &Owner{rt: r}
 }
 
-func (r *Runtime) NewOwner() *Owner {
-	return r.newOwner(false)
+func newConsumerOwner(r *Runtime, parent *Owner, c *Consumer) *Owner {
+	if parent == nil && r.rootOwner != nil {
+		parent = r.rootOwner
+	}
+	o := &Owner{
+		rt:              r,
+		isConsumerOwner: true,
+		consumer:        c,
+		parent:          parent,
+	}
+	if parent != nil {
+		parent.AddChild(o)
+	}
+	return o
 }
 
-func (r *Runtime) newOwner(isComputed bool) *Owner {
+func (r *Runtime) NewOwner() *Owner {
 	if r.isDisposed() {
 		return &Owner{
-			rt:         r,
-			isComputed: isComputed,
-			disposed:   true,
+			rt:       r,
+			disposed: true,
 		}
 	}
 
@@ -107,9 +118,8 @@ func (r *Runtime) newOwner(isComputed bool) *Owner {
 	}
 
 	o := &Owner{
-		rt:         r,
-		isComputed: isComputed,
-		parent:     parent,
+		rt:     r,
+		parent: parent,
 	}
 
 	if parent != nil {
@@ -151,7 +161,7 @@ func (o *Owner) Run(fn func() error) (err error) {
 	o.run.lock(o.rt.singleThreaded)
 	defer o.run.unlock(o.rt.singleThreaded)
 
-	if !o.isComputed {
+	if !o.isConsumerOwner {
 		o.lock()
 		o.disposed = false
 		o.unlock()
@@ -260,17 +270,14 @@ func (n *Owner) Dispose() {
 func (n *Owner) disposeWith(firstUnhandled *any) {
 	n.lock()
 	n.disposed = true
+	c := n.consumer
+	n.consumer = nil
 	n.unlock()
 
 	n.cleanupWith(firstUnhandled)
 
-	n.lock()
-	fns := n.disposeListeners
-	n.disposeListeners = nil
-	n.unlock()
-
-	for _, fn := range fns {
-		n.callCleanupStep(fn, firstUnhandled)
+	if c != nil {
+		c.destroy()
 	}
 }
 
@@ -342,29 +349,22 @@ func (n *Owner) callCleanupStep(fn func(), firstUnhandled *any) {
 	fn()
 }
 
-// OnCleanup registers a function to be called ONCE when this node recomputes (for Computed) AND when the owner is disposed.
+// OnCleanup registers a function to be called ONCE when this node recomputes (for Computed/Effect) AND when the owner is disposed.
 func (n *Owner) OnCleanup(fn func()) {
 	if n.rt.isDisposed() {
 		return
 	}
 
 	n.lock()
-	if !n.isComputed {
+	if !n.isConsumerOwner {
 		n.disposed = false
 	}
 	n.cleanups = append(n.cleanups, fn)
 	n.unlock()
 
-	if !n.isComputed && n.parent != nil {
+	if !n.isConsumerOwner && n.parent != nil {
 		n.parent.AddChild(n)
 	}
-}
-
-// OnDispose registers a function to be called ONCE, only when the owner is disposed (not when a Computed node is recomputed).
-func (n *Owner) OnDispose(fn func()) {
-	n.lock()
-	n.disposeListeners = append(n.disposeListeners, fn)
-	n.unlock()
 }
 
 func (n *Owner) OnError(fn func(any)) {
