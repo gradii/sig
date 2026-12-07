@@ -1,106 +1,59 @@
 package internal
 
-type EffectType int
-
-const (
-	EffectRender EffectType = iota
-	EffectUser
-)
-
-type Effect struct {
-	*Computed
+type EffectNode struct {
+	Consumer
+	fn func()
 }
 
-func (r *Runtime) NewEffect(typ EffectType, effect func()) *Effect {
-	sig := r.NewSignal(nil, ComparablePredicate)
-	c := &Computed{
-		Owner:      r.newOwner(true),
-		Signal:     sig,
-		isEffect:   true,
-		effectType: typ,
-		compute: func(node *Computed) any {
-			effect()
-			return nil
-		},
+func (r *Runtime) NewEffect(typ EffectType, effect func()) *EffectNode {
+	e := &EffectNode{
+		fn: effect,
 	}
-	sig.computed = c
-
-	c.OnDispose(func() {
-		c.AddFlag(FlagDisposed)
-		r.removeFromHeap(c)
-		c.ClearDeps()
-	})
-
-	e := &Effect{Computed: c}
+	e.initConsumer(r, "", true /*allowSignalWrites*/, true /*alwaysLive*/, true /*isEffect*/, typ)
+	e.runEffectFn = e.execute
 
 	if !r.isDisposed() {
-		c.Owner.run.lock(r.singleThreaded)
-		c.runEffectLockedOwner()
-		c.Owner.run.unlock(r.singleThreaded)
+		// Wrap initial synchronous run in NewBatch so any self-writes inside effect()
+		// settle cleanly after the first run finishes tracking all of its dependencies.
+		r.NewBatch(e.execute)
 	}
 
 	return e
 }
 
-func (e *Effect) Type() EffectType {
+func (e *EffectNode) Type() EffectType {
 	return e.effectType
 }
 
-func (c *Computed) scheduleEffectExecution() {
-	r := c.Owner.rt
-	c.Owner.run.lock(r.singleThreaded)
-	defer c.Owner.run.unlock(r.singleThreaded)
+func (e *EffectNode) execute() {
+	r := e.rt
+	e.run.lock(r.singleThreaded)
+	defer e.run.unlock(r.singleThreaded)
 
-	if r.isDisposed() || c.HasFlag(FlagDisposed) {
+	if r.isDisposed() || e.HasFlag(FlagDisposed) {
 		return
 	}
 
-	c.RemoveFlag(FlagDirty | FlagCheck)
-	c.DisposeChildren()
-	c.ClearDeps()
-
-	r.lock()
-	if !r.disposed && !c.HasFlag(FlagDisposed) && !c.inEffectQueue {
-		c.inEffectQueue = true
-		r.effectQueue.Enqueue(c.effectType, func() {
-			r.lock()
-			c.inEffectQueue = false
-			disposed := r.disposed || c.HasFlag(FlagDisposed)
-			r.unlock()
-			if disposed {
-				return
-			}
-
-			c.Owner.run.lock(r.singleThreaded)
-			defer c.Owner.run.unlock(r.singleThreaded)
-			c.runEffectLockedOwner()
-		})
-	}
-	r.unlock()
-}
-
-func (c *Computed) runEffectLockedOwner() {
-	r := c.Owner.rt
-	if r.isDisposed() || c.HasFlag(FlagDisposed) {
+	wasInitialized := e.initialized
+	e.RemoveFlag(FlagDirty)
+	if wasInitialized && !e.pollProducersForChangeLockedOwner() {
 		return
 	}
+	e.initialized = true
 
-	c.lock()
-	shouldCleanup := c.initialized
-	c.initialized = true
-	c.unlock()
-
-	r.tracker.RunWithComputation(c, func() {
-		if shouldCleanup {
+	r.tracker.RunWithConsumer(&e.Consumer, true, func() {
+		if wasInitialized && e.owner != nil {
 			r.tracker.RunUntracked(func() {
 				var firstUnhandled any
-				c.cleanupWith(&firstUnhandled)
-				c.ClearDeps()
+				e.owner.cleanupWith(&firstUnhandled)
 				if firstUnhandled != nil {
 					panic(firstUnhandled)
 				}
 			})
 		}
-		c.compute(c)
+
+		e.resetBeforeComputation()
+		defer e.finalizeAfterComputation()
+		e.fn()
 	})
 }

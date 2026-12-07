@@ -1,26 +1,26 @@
 package internal
 
-type PriorityHeap struct {
-	min  int
-	max  int
-	size int
-
-	nodes  []*heapNode             // [bucket]head
-	lookup map[*Computed]*heapNode // O(1) lookup by node
-}
-
 type heapNode struct {
-	node   *Computed
-	bucket int
+	consumer *Consumer
+	bucket   int
+	inHeap   bool
 
 	next *heapNode
 	prev *heapNode
 }
 
+// PriorityHeap is a zero-allocation intrusive bucket priority queue ordered by topological height.
+// All methods require the caller to hold Runtime.lock().
+type PriorityHeap struct {
+	min   int
+	max   int
+	size  int
+	nodes []*heapNode
+}
+
 func NewHeap() *PriorityHeap {
 	return &PriorityHeap{
-		nodes:  make([]*heapNode, 16),
-		lookup: make(map[*Computed]*heapNode),
+		nodes: make([]*heapNode, 16),
 	}
 }
 
@@ -47,10 +47,11 @@ func (h *PriorityHeap) ensureCapacity(bucket int) {
 func (h *PriorityHeap) insertBucket(entry *heapNode, bucket int) {
 	h.ensureCapacity(bucket)
 	entry.bucket = bucket
+	entry.inHeap = true
 
 	if h.nodes[bucket] == nil {
 		h.nodes[bucket] = entry
-		entry.prev = entry // tail pointer stored on head.prev
+		entry.prev = entry // tail stored on head.prev
 		entry.next = nil
 	} else {
 		head := h.nodes[bucket]
@@ -98,6 +99,7 @@ func (h *PriorityHeap) unlinkBucket(entry *heapNode) {
 
 	entry.prev = nil
 	entry.next = nil
+	entry.inHeap = false
 	h.size--
 	if h.size == 0 {
 		h.min = 0
@@ -105,72 +107,69 @@ func (h *PriorityHeap) unlinkBucket(entry *heapNode) {
 	}
 }
 
-// Insert places node into the priority heap if not disposed and not already queued.
-// Caller must hold Runtime lock.
-func (h *PriorityHeap) Insert(node *Computed) {
-	if node.HasFlag(FlagDisposed) {
+func (h *PriorityHeap) Insert(c *Consumer) {
+	if c.HasFlag(FlagDisposed) {
 		return
 	}
-	if _, ok := h.lookup[node]; ok {
+	entry := &c.heapEntry
+	if entry.inHeap {
 		return
 	}
-	node.AddFlag(FlagInHeap)
-
-	entry := &heapNode{node: node}
-	h.lookup[node] = entry
-	h.insertBucket(entry, node.GetHeight())
+	entry.consumer = c
+	c.AddFlag(FlagInHeap)
+	h.insertBucket(entry, c.GetHeight())
 }
 
-// Rebucket moves an already-queued node to newBucket if its topological height changed.
-// Caller must hold Runtime lock.
-func (h *PriorityHeap) Rebucket(node *Computed, newBucket int) {
-	entry, ok := h.lookup[node]
-	if !ok || entry.bucket == newBucket {
+func (h *PriorityHeap) Rebucket(c *Consumer, newBucket int) {
+	entry := &c.heapEntry
+	if !entry.inHeap || entry.bucket == newBucket {
 		return
 	}
 	h.unlinkBucket(entry)
 	h.insertBucket(entry, newBucket)
 }
 
-// Remove deletes node from the heap using lookup as ground truth.
-// Caller must hold Runtime lock.
-func (h *PriorityHeap) Remove(node *Computed) {
-	entry, ok := h.lookup[node]
-	if !ok {
-		node.RemoveFlag(FlagInHeap)
+func (h *PriorityHeap) Remove(c *Consumer) {
+	entry := &c.heapEntry
+	if !entry.inHeap {
+		c.RemoveFlag(FlagInHeap)
 		return
 	}
-	delete(h.lookup, node)
-	node.RemoveFlag(FlagInHeap)
+	c.RemoveFlag(FlagInHeap)
 	h.unlinkBucket(entry)
 }
 
-// PopMin removes and returns the lowest-height node in the heap, or nil if empty.
-// Caller must hold Runtime lock.
-func (h *PriorityHeap) PopMin() *Computed {
+func (h *PriorityHeap) PopMin() *Consumer {
 	if h.size == 0 {
 		return nil
 	}
 	for h.min <= h.max {
 		if entry := h.nodes[h.min]; entry != nil {
-			node := entry.node
-			h.Remove(node)
-			return node
+			c := entry.consumer
+			h.Remove(c)
+			return c
 		}
 		h.min++
 	}
 	return nil
 }
 
-// Clear empties the heap and resets all FlagInHeap flags.
-// Caller must hold Runtime lock.
 func (h *PriorityHeap) Clear() {
-	for node, entry := range h.lookup {
-		node.RemoveFlag(FlagInHeap)
-		h.nodes[entry.bucket] = nil
-		entry.prev = nil
-		entry.next = nil
-		delete(h.lookup, node)
+	if h.size == 0 {
+		return
+	}
+	for i := h.min; i <= h.max; i++ {
+		for entry := h.nodes[i]; entry != nil; {
+			next := entry.next
+			if entry.consumer != nil {
+				entry.consumer.RemoveFlag(FlagInHeap)
+			}
+			entry.prev = nil
+			entry.next = nil
+			entry.inHeap = false
+			entry = next
+		}
+		h.nodes[i] = nil
 	}
 	h.size = 0
 	h.min = 0

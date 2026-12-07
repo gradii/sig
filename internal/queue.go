@@ -1,36 +1,55 @@
 package internal
 
+type EffectType int
+
+const (
+	EffectRender EffectType = iota
+	EffectUser
+)
+
+// EffectQueue is a double-buffered, zero-allocation typed queue for scheduled effects.
+// All methods require the caller to hold Runtime.lock().
 type EffectQueue struct {
-	effects [2][]func()
+	active [2][]*Consumer
+	spare  [2][]*Consumer
 }
 
 func NewEffectQueue() *EffectQueue {
 	return &EffectQueue{}
 }
 
-// Enqueue appends an effect callback. Caller must hold Runtime lock.
-func (q *EffectQueue) Enqueue(typ EffectType, fn func()) {
-	q.effects[typ] = append(q.effects[typ], fn)
+func (q *EffectQueue) Enqueue(typ EffectType, c *Consumer) {
+	q.active[typ] = append(q.active[typ], c)
 }
 
-// Take swaps out all queued effects of typ and resets the slot to nil so
-// re-entrant Enqueue calls never overwrite an active iteration buffer or retain closures.
-// Caller must hold Runtime lock.
-func (q *EffectQueue) Take(typ EffectType) []func() {
-	batch := q.effects[typ]
-	q.effects[typ] = nil
+func (q *EffectQueue) Take(typ EffectType) []*Consumer {
+	batch := q.active[typ]
+	if len(batch) == 0 {
+		return nil
+	}
+	q.active[typ] = q.spare[typ][:0]
+	q.spare[typ] = nil
 	return batch
 }
 
-// HasPending reports whether any effect callbacks are queued. Caller must hold Runtime lock.
-func (q *EffectQueue) HasPending() bool {
-	return len(q.effects[EffectRender]) > 0 || len(q.effects[EffectUser]) > 0
+func (q *EffectQueue) Recycle(typ EffectType, batch []*Consumer) {
+	clear(batch)
+	if cap(batch) > cap(q.spare[typ]) {
+		q.spare[typ] = batch[:0]
+	}
 }
 
-// Clear drops all queued effects. Caller must hold Runtime lock.
+func (q *EffectQueue) HasPending() bool {
+	return len(q.active[EffectRender]) > 0 || len(q.active[EffectUser]) > 0
+}
+
 func (q *EffectQueue) Clear() {
-	q.effects[EffectRender] = nil
-	q.effects[EffectUser] = nil
+	for typ := range 2 {
+		clear(q.active[typ])
+		q.active[typ] = q.active[typ][:0]
+		clear(q.spare[typ])
+		q.spare[typ] = q.spare[typ][:0]
+	}
 }
 
 type SettledQueue struct {
@@ -41,20 +60,16 @@ func NewSettledQueue() *SettledQueue {
 	return &SettledQueue{}
 }
 
-// Enqueue appends a settled callback. Caller must hold Runtime lock.
 func (q *SettledQueue) Enqueue(fn func()) {
 	q.callbacks = append(q.callbacks, fn)
 }
 
-// Take swaps out all queued callbacks and resets the buffer to nil.
-// Caller must hold Runtime lock.
 func (q *SettledQueue) Take() []func() {
 	batch := q.callbacks
 	q.callbacks = nil
 	return batch
 }
 
-// Clear drops all queued callbacks. Caller must hold Runtime lock.
 func (q *SettledQueue) Clear() {
 	q.callbacks = nil
 }

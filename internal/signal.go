@@ -1,192 +1,115 @@
 package internal
 
 import (
-	"iter"
+	"fmt"
 	"reflect"
-	"sync"
 )
 
-type Signal struct {
-	*ReactiveNode
-
-	mu        sync.RWMutex
-	value     any
-	version   uint64
-	computed  *Computed
-	subsHead  *DependencyLink
-	predicate func(a, b any) bool
+type SignalNode[T any] struct {
+	Producer
+	value T
+	equal func(a, b T) bool
 }
 
-func (r *Runtime) NewSignal(initial any, predicate func(a, b any) bool) *Signal {
-	if predicate == nil {
-		predicate = DefaultPredicate
+func NewSignalNode[T any](r *Runtime, initial T, equal func(a, b T) bool, debugName string) *SignalNode[T] {
+	if equal == nil {
+		equal = DefaultEqual[T]()
 	}
-	return &Signal{
-		ReactiveNode: r.NewNode(),
-		value:        initial,
-		predicate:    predicate,
+	s := &SignalNode[T]{
+		value: initial,
+		equal: equal,
 	}
+	s.initProducer(r, debugName, nil)
+	return s
 }
 
-func (s *Signal) lock() {
-	if !s.rt.singleThreaded {
-		s.mu.Lock()
-	}
+func (s *SignalNode[T]) Read() T {
+	s.producerAccessed()
+	return s.Peek()
 }
 
-func (s *Signal) unlock() {
-	if !s.rt.singleThreaded {
-		s.mu.Unlock()
-	}
-}
-
-func (s *Signal) rlock() {
-	if !s.rt.singleThreaded {
-		s.mu.RLock()
-	}
-}
-
-func (s *Signal) runlock() {
-	if !s.rt.singleThreaded {
-		s.mu.RUnlock()
-	}
-}
-
-func (s *Signal) Read() any {
-	s.rt.tracker.Track(s)
-	return s.Value()
-}
-
-func (s *Signal) Value() any {
-	s.rlock()
+func (s *SignalNode[T]) Peek() T {
+	s.valRLock()
 	v := s.value
-	s.runlock()
+	s.valRUnlock()
 	return v
 }
 
-func (s *Signal) Version() uint64 {
-	s.rlock()
-	ver := s.version
-	s.runlock()
-	return ver
-}
-
-func (s *Signal) Write(v any) {
+func (s *SignalNode[T]) Write(v T) {
 	r := s.rt
+	r.AssertWritesAllowed()
 	if r.isDisposed() {
 		return
 	}
 
 	for {
-		s.rlock()
+		s.valRLock()
 		oldVal := s.value
 		oldVer := s.version
-		pred := s.predicate
-		s.runlock()
+		eq := s.equal
+		s.valRUnlock()
 
-		if pred(oldVal, v) {
+		var isEqual bool
+		r.tracker.RunSuspended(func() {
+			isEqual = eq(oldVal, v)
+		})
+		if isEqual {
 			return
 		}
 
-		s.lock()
+		s.valLock()
 		if s.version == oldVer {
 			s.value = v
 			s.version++
-			s.unlock()
+			r.IncrementEpoch()
+			s.valUnlock()
 			break
 		}
-		s.unlock()
+		s.valUnlock()
 	}
 
-	r.lock()
-	if r.disposed {
-		r.unlock()
-		return
-	}
-	r.propagateSignalChangeLocked(s)
-	r.unlock()
-
-	r.Schedule(true)
+	r.NotifySignalWrite(&s.Producer)
 }
 
-func (s *Signal) Subs() iter.Seq[*Computed] {
-	return func(yield func(*Computed) bool) {
-		s.rlock()
-		var snapshot []*Computed
-		for link := s.subsHead; link != nil; link = link.nextSub {
-			snapshot = append(snapshot, link.sub)
-		}
-		s.runlock()
-
-		for _, sub := range snapshot {
-			if !yield(sub) {
-				return
-			}
-		}
-	}
-}
-
-// addSubLink appends link to s's subscriber list. Caller must hold s.lock().
-func (s *Signal) addSubLink(link *DependencyLink) {
-	if s.subsHead == nil {
-		s.subsHead = link
-		link.prevSub = link // tail stored on head.prevSub
-		link.nextSub = nil
-	} else {
-		tail := s.subsHead.prevSub
-		tail.nextSub = link
-		link.prevSub = tail
-		link.nextSub = nil
-		s.subsHead.prevSub = link
-	}
-}
-
-func (s *Signal) removeSubLink(link *DependencyLink) {
-	s.lock()
-	defer s.unlock()
-
-	if link.prevSub == nil {
+func (s *SignalNode[T]) Update(updater func(T) T) {
+	r := s.rt
+	r.AssertWritesAllowed()
+	if r.isDisposed() {
 		return
 	}
 
-	if link.prevSub == link {
-		s.subsHead = nil
-		link.prevSub = nil
-		link.nextSub = nil
-		return
-	}
-
-	if link == s.subsHead {
-		s.subsHead = link.nextSub
-	} else {
-		link.prevSub.nextSub = link.nextSub
-	}
-
-	if link.nextSub != nil {
-		link.nextSub.prevSub = link.prevSub
-	} else if s.subsHead != nil {
-		s.subsHead.prevSub = link.prevSub
-	}
-
-	link.prevSub = nil
-	link.nextSub = nil
+	var next T
+	r.tracker.RunUntracked(func() {
+		next = updater(s.Peek())
+	})
+	s.Write(next)
 }
 
-func (s *Signal) SetPredicate(predicate func(a, b any) bool) {
-	if predicate == nil {
-		predicate = DefaultPredicate
+func (s *SignalNode[T]) FormatString() string {
+	v := s.Peek()
+	if s.debugName != "" {
+		return fmt.Sprintf("[Signal (%s): %v]", s.debugName, v)
 	}
-	s.lock()
-	s.predicate = predicate
-	s.unlock()
+	return fmt.Sprintf("[Signal: %v]", v)
 }
 
-func ComparablePredicate(a, b any) bool {
-	return a == b
+func EqualComparable[T any](a, b T) bool {
+	return any(a) == any(b)
+}
+
+func EqualFallback[T any](a, b T) bool {
+	return DefaultPredicate(a, b)
+}
+
+func DefaultEqual[T any]() func(a, b T) bool {
+	if IsStrictlyComparable(reflect.TypeFor[T]()) {
+		return EqualComparable[T]
+	}
+	return EqualFallback[T]
 }
 
 // IsStrictlyComparable reports whether values of type t can always be compared with `==`
-// inside an `any` interface without risking a runtime panic on dynamic interface payloads.
+// without risking a runtime panic on uncomparable dynamic interface payloads.
 func IsStrictlyComparable(t reflect.Type) bool {
 	if t == nil {
 		return false

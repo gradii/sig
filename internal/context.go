@@ -19,7 +19,7 @@ func (c *Context) Value() any {
 }
 
 func (c *Context) ValueIn(r *Runtime) any {
-	owner := r.CurrentOwner()
+	owner := r.CurrentOwnerForLookup()
 
 	for o := owner; o != nil; o = o.parent {
 		if val, ok := o.getContext(c.id); ok {

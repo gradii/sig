@@ -1,13 +1,19 @@
 package internal
 
 type DependencyLink struct {
-	dep        *Signal
-	sub        *Computed
-	depVersion uint64
+	dep               *Producer
+	sub               *Consumer
+	depVersion        uint64
+	knownValidAtEpoch uint64
 
-	prevDep *DependencyLink
+	// Singly-linked forward dependency list owned by sub (producersHead .. producersTail),
+	// or free-list pointer when sitting in sub.freeLinks.
 	nextDep *DependencyLink
 
-	prevSub *DependencyLink
-	nextSub *DependencyLink
+	// Doubly-linked reverse live-consumer list on dep (consumersHead .. consumersTail).
+	// Populated ONLY while sub is Live (prevents dangling references blocking GC of destroyed watchers).
+	prevSub  *DependencyLink
+	nextSub  *DependencyLink
+	inLive   bool
+	isInline bool
 }

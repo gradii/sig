@@ -13,12 +13,13 @@ type RuntimeConfig struct {
 }
 
 type scopeState struct {
-	currentOwner       *Owner
-	currentComputation *Computed
-	untrackedDepth     int // 0 means tracking enabled
-	batchDepth         int
-	batchDirty         bool
-	computingStack     []*Computed
+	currentOwner      *Owner
+	lazyOwnerConsumer *Consumer
+	currentConsumer   *Consumer
+	untrackedDepth    int // 0 means tracking enabled
+	batchDepth        int
+	batchDirty        bool
+	computingStack    []*Consumer
 }
 
 type goroutineScope struct {
@@ -32,6 +33,9 @@ type Runtime struct {
 	singleThreaded bool
 	isDefault      bool
 	onSchedule     func(flush func())
+
+	epochAtom uint64 // accessed atomically in concurrent mode, directly in singleThreaded
+	epochST   uint64
 
 	disposedAtom    atomic.Bool
 	disposed        bool
@@ -75,6 +79,8 @@ func NewRuntimeWithConfig(cfg RuntimeConfig) *Runtime {
 		singleThreaded:     cfg.SingleThreaded,
 		isDefault:          cfg.IsDefault,
 		onSchedule:         cfg.OnSchedule,
+		epochAtom:          1,
+		epochST:            1,
 		heap:               NewHeap(),
 		effectQueue:        NewEffectQueue(),
 		settledQueue:       NewSettledQueue(),
@@ -89,6 +95,31 @@ func NewRuntimeWithConfig(cfg RuntimeConfig) *Runtime {
 		r.rootOwner = newRootOwner(r)
 	}
 	return r
+}
+
+func (r *Runtime) Epoch() uint64 {
+	if r.singleThreaded {
+		return r.epochST
+	}
+	return atomic.LoadUint64(&r.epochAtom)
+}
+
+func (r *Runtime) IncrementEpoch() uint64 {
+	if r.singleThreaded {
+		r.epochST++
+		return r.epochST
+	}
+	return atomic.AddUint64(&r.epochAtom, 1)
+}
+
+func (r *Runtime) AssertWritesAllowed() {
+	if !r.tracker.UpdatesAllowed() {
+		panic("sig: cannot write to signals within a computed derivation")
+	}
+}
+
+func (r *Runtime) Tracker() *Tracker {
+	return r.tracker
 }
 
 func (r *Runtime) lock() {
@@ -108,6 +139,14 @@ func (r *Runtime) isDisposed() bool {
 		return r.disposed
 	}
 	return r.disposedAtom.Load()
+}
+
+func (r *Runtime) IsDisposed() bool {
+	return r.isDisposed()
+}
+
+func (r *Runtime) IsSingleThreaded() bool {
+	return r.singleThreaded
 }
 
 func (r *Runtime) enterScope() (int64, *scopeState) {
@@ -212,146 +251,138 @@ func (r *Runtime) RootChildrenCount() int {
 	return count
 }
 
-func (r *Runtime) removeFromHeap(c *Computed) {
-	r.lock()
-	r.heap.Remove(c)
-	r.unlock()
-}
-
-// propagateSignalChangeLocked marks direct subscribers FlagDirty (inserting them into the heap)
-// and marks transitive Computed subscribers FlagCheck via iterative BFS.
+// producerAddLiveConsumerLocked attaches link to prod's live consumer list and transitively
+// upgrades prod if prod just transitioned from Non-Live to Live (Angular's producerAddLiveConsumer).
 // Caller must hold r.lock().
-func (r *Runtime) propagateSignalChangeLocked(source *Signal) {
-	var directBuf [16]*Computed
-	direct := directBuf[:0]
+func (r *Runtime) producerAddLiveConsumerLocked(prod *Producer, link *DependencyLink) {
+	if link.inLive {
+		return
+	}
+	wasLive := prod.consumer != nil && prod.consumer.isLiveLocked()
+	tail := prod.consumersTail
+	link.nextSub = nil
+	link.prevSub = tail
+	if tail != nil {
+		tail.nextSub = link
+	} else {
+		prod.consumersHead = link
+	}
+	prod.consumersTail = link
+	link.inLive = true
 
-	source.rlock()
-	for link := source.subsHead; link != nil; link = link.nextSub {
-		if !link.sub.HasFlag(FlagDisposed) {
-			direct = append(direct, link.sub)
+	if prod.consumer != nil && !wasLive {
+		for upLink := prod.consumer.producersHead; upLink != nil; upLink = upLink.nextDep {
+			r.producerAddLiveConsumerLocked(upLink.dep, upLink)
+			if h := upLink.dep.GetHeight() + 1; h > prod.consumer.GetHeight() {
+				prod.consumer.SetHeight(h)
+			}
 		}
 	}
-	source.runlock()
+}
 
-	if len(direct) == 0 {
+// producerRemoveLiveConsumerLinkLocked unlinks link from its producer's live consumer list and
+// transitively downgrades the producer if it lost its last live consumer (Angular's producerRemoveLiveConsumerLink).
+// Caller must hold r.lock().
+func (r *Runtime) producerRemoveLiveConsumerLinkLocked(link *DependencyLink) {
+	if !link.inLive {
+		return
+	}
+	prod := link.dep
+	nextSub := link.nextSub
+	prevSub := link.prevSub
+	link.nextSub = nil
+	link.prevSub = nil
+	link.inLive = false
+
+	if nextSub != nil {
+		nextSub.prevSub = prevSub
+	} else {
+		prod.consumersTail = prevSub
+	}
+	if prevSub != nil {
+		prevSub.nextSub = nextSub
+	} else {
+		prod.consumersHead = nextSub
+		if prod.consumer != nil && !prod.consumer.isLiveLocked() {
+			r.heap.Remove(prod.consumer)
+			for upLink := prod.consumer.producersHead; upLink != nil; upLink = upLink.nextDep {
+				if upLink.inLive {
+					r.producerRemoveLiveConsumerLinkLocked(upLink)
+				}
+			}
+		}
+	}
+}
+
+// propagateSignalChangeLocked marks reachable live consumers FlagDirty (short-circuiting at
+// already-dirty intermediate Computeds) and schedules live Effects into PriorityHeap.
+// Caller must hold r.lock().
+func (r *Runtime) propagateSignalChangeLocked(source *Producer) {
+	if source.consumersHead == nil {
 		return
 	}
 
-	var queueBuf [16]*Computed
+	var queueBuf [16]*Consumer
 	queue := queueBuf[:0]
 
-	for _, sub := range direct {
-		sub.dirtyGen++
-		sub.AddFlag(FlagDirty)
-		r.heap.Insert(sub)
-		if !sub.isEffect {
-			queue = append(queue, sub)
+	for link := source.consumersHead; link != nil; link = link.nextSub {
+		if !link.sub.HasFlag(FlagDisposed) {
+			queue = append(queue, link.sub)
 		}
 	}
 
-	if len(queue) == 0 {
-		return
-	}
-
-	var visitedBuf [32]*Computed
-	visitedSlice := visitedBuf[:0]
-	var visitedMap map[*Computed]struct{}
-
-	isVisited := func(n *Computed) bool {
-		if visitedMap != nil {
-			_, ok := visitedMap[n]
-			return ok
-		}
-		for _, v := range visitedSlice {
-			if v == n {
-				return true
-			}
-		}
-		return false
-	}
-
-	markVisited := func(n *Computed) {
-		if visitedMap != nil {
-			visitedMap[n] = struct{}{}
-			return
-		}
-		if len(visitedSlice) < cap(visitedSlice) {
-			visitedSlice = append(visitedSlice, n)
-			return
-		}
-		visitedMap = make(map[*Computed]struct{}, 64)
-		for _, v := range visitedSlice {
-			visitedMap[v] = struct{}{}
-		}
-		visitedMap[n] = struct{}{}
-	}
-
-	for _, sub := range queue {
-		markVisited(sub)
-	}
-
-	var nextSubsBuf [16]*Computed
 	for head := 0; head < len(queue); head++ {
-		curr := queue[head]
+		cur := queue[head]
+		queue[head] = nil
 
-		nextSubs := nextSubsBuf[:0]
-		curr.Signal.rlock()
-		for link := curr.Signal.subsHead; link != nil; link = link.nextSub {
-			ds := link.sub
-			if !ds.isEffect && !ds.HasFlag(FlagDisposed) {
-				nextSubs = append(nextSubs, ds)
-			}
+		cur.dirtyGen++
+		alreadyDirty := cur.HasFlag(FlagDirty)
+		if !alreadyDirty {
+			cur.AddFlag(FlagDirty)
 		}
-		curr.Signal.runlock()
 
-		for _, ds := range nextSubs {
-			if isVisited(ds) {
-				continue
-			}
-			markVisited(ds)
-			// By invariant, if ds already has FlagCheck, all of its current downstream
-			// nodes also have FlagCheck (any newly added link requires pulling ds clean first).
-			if !ds.HasFlag(FlagCheck) {
-				ds.AddFlag(FlagCheck)
-				queue = append(queue, ds)
+		if cur.isEffect {
+			r.heap.Insert(cur)
+			continue
+		}
+
+		if !alreadyDirty && cur.consumersHead != nil {
+			for link := cur.consumersHead; link != nil; link = link.nextSub {
+				if !link.sub.HasFlag(FlagDisposed) {
+					queue = append(queue, link.sub)
+				}
 			}
 		}
 	}
 }
 
-// relaxHeightsLocked updates topological heights across the reachable subgraph from root
-// using 2-pass Kahn longest-path relaxation and rebuckets any affected nodes already in the heap.
-// Returns true without mutating heights if dep.computed is reachable from root (a dependency cycle).
+// relaxHeightsLocked updates topological heights across the reachable live subgraph from root
+// using 2-pass Kahn longest-path relaxation and rebuckets any affected Effects in PriorityHeap.
+// Returns true without mutating heights if dep.consumer is reachable from root (a cycle).
 // Caller must hold r.lock().
-func (r *Runtime) relaxHeightsLocked(dep *Signal, root *Computed) bool {
+func (r *Runtime) relaxHeightsLocked(dep *Producer, root *Consumer) bool {
 	minRootH := dep.GetHeight() + 1
 	if minRootH <= root.GetHeight() {
 		return false
 	}
 
-	root.Signal.rlock()
-	hasSubs := root.Signal.subsHead != nil
-	root.Signal.runlock()
-	if !hasSubs {
+	if root.consumersHead == nil {
 		root.SetHeight(minRootH)
 		r.heap.Rebucket(root, minRootH)
 		return false
 	}
 
-	// Pass 1: collect reachable subgraph and compute local in-degrees within the subgraph.
-	inDeg := map[*Computed]int{root: 0}
-	bfs := []*Computed{root}
+	inDeg := map[*Consumer]int{root: 0}
+	bfs := []*Consumer{root}
 
 	for head := 0; head < len(bfs); head++ {
 		u := bfs[head]
-		u.Signal.rlock()
-		for link := u.Signal.subsHead; link != nil; link = link.nextSub {
+		for link := u.consumersHead; link != nil; link = link.nextSub {
 			v := link.sub
 			if v.HasFlag(FlagDisposed) {
 				continue
 			}
-			if dep.computed != nil && v == dep.computed {
-				u.Signal.runlock()
+			if dep.consumer != nil && v == dep.consumer {
 				return true
 			}
 			prev, seen := inDeg[v]
@@ -360,14 +391,12 @@ func (r *Runtime) relaxHeightsLocked(dep *Signal, root *Computed) bool {
 				bfs = append(bfs, v)
 			}
 		}
-		u.Signal.runlock()
 	}
 
 	root.SetHeight(minRootH)
 	r.heap.Rebucket(root, minRootH)
 
-	// Pass 2: Kahn topological longest-path relaxation.
-	var ready []*Computed
+	var ready []*Consumer
 	if inDeg[root] == 0 {
 		ready = append(ready, root)
 	}
@@ -376,8 +405,7 @@ func (r *Runtime) relaxHeightsLocked(dep *Signal, root *Computed) bool {
 		u := ready[head]
 		uH := u.GetHeight()
 
-		u.Signal.rlock()
-		for link := u.Signal.subsHead; link != nil; link = link.nextSub {
+		for link := u.consumersHead; link != nil; link = link.nextSub {
 			v := link.sub
 			if v.HasFlag(FlagDisposed) {
 				continue
@@ -391,10 +419,28 @@ func (r *Runtime) relaxHeightsLocked(dep *Signal, root *Computed) bool {
 				ready = append(ready, v)
 			}
 		}
-		u.Signal.runlock()
 	}
 
 	return false
+}
+
+// NotifySignalWrite propagates dirty notifications to live consumers and triggers scheduling if
+// any live consumers exist.
+func (r *Runtime) NotifySignalWrite(source *Producer) {
+	r.lock()
+	if r.disposed {
+		r.unlock()
+		return
+	}
+	hasLive := source.consumersHead != nil
+	if hasLive {
+		r.propagateSignalChangeLocked(source)
+	}
+	r.unlock()
+
+	if hasLive {
+		r.Schedule(true)
+	}
 }
 
 func (r *Runtime) Schedule(force bool) {
@@ -573,12 +619,15 @@ func (r *Runtime) Flush() {
 				break
 			}
 			node := r.heap.PopMin()
+			if node != nil && !node.HasFlag(FlagDisposed) && !node.inEffectQueue {
+				node.inEffectQueue = true
+				r.effectQueue.Enqueue(node.effectType, node)
+			}
 			r.unlock()
 
 			if node == nil {
 				break
 			}
-			r.recomputeFromFlush(node)
 		}
 
 		r.runEffectPhase(EffectRender, r.renderSettledQueue)
@@ -596,14 +645,26 @@ func (r *Runtime) runEffectPhase(typ EffectType, settledQ *SettledQueue) {
 		r.unlock()
 		return
 	}
-	effects := r.effectQueue.Take(typ)
+	batch := r.effectQueue.Take(typ)
 	r.unlock()
 
-	for _, effect := range effects {
-		if r.isDisposed() {
-			return
+	if len(batch) > 0 {
+		defer func() {
+			r.lock()
+			r.effectQueue.Recycle(typ, batch)
+			r.unlock()
+		}()
+
+		for _, consumer := range batch {
+			r.lock()
+			consumer.inEffectQueue = false
+			disposed := r.disposed || consumer.HasFlag(FlagDisposed)
+			r.unlock()
+			if disposed {
+				continue
+			}
+			consumer.runEffectFn()
 		}
-		effect()
 	}
 
 	r.lock()
@@ -628,19 +689,6 @@ func (r *Runtime) runSettledCallbacks(callbacks []func()) {
 			cb()
 		}
 	})
-}
-
-func (r *Runtime) recomputeFromFlush(node *Computed) {
-	if r.isDisposed() || node.HasFlag(FlagDisposed) {
-		return
-	}
-	if node.isEffect {
-		node.scheduleEffectExecution()
-		return
-	}
-	node.Owner.run.lock(r.singleThreaded)
-	defer node.Owner.run.unlock(r.singleThreaded)
-	node.recomputeLockedOwner(false)
 }
 
 func (r *Runtime) Dispose() {
@@ -678,7 +726,11 @@ func (r *Runtime) CurrentOwner() *Owner {
 	return r.tracker.CurrentOwner()
 }
 
-func (r *Runtime) CurrentComputation() *Computed {
+func (r *Runtime) CurrentOwnerForLookup() *Owner {
+	return r.tracker.CurrentOwnerForLookup()
+}
+
+func (r *Runtime) CurrentComputation() *Consumer {
 	return r.tracker.CurrentComputation()
 }
 

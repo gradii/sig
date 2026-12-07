@@ -54,7 +54,8 @@ func TestComputed(t *testing.T) {
 		a.Read()
 		b.Read()
 
-		count.Write(10) // should recompute a but not b since a's value didn't change
+		count.Write(10) // should recompute a on pull but not b since a's value didn't change
+		b.Read()
 
 		assert.Equal(t, []string{
 			"running a",
@@ -81,8 +82,11 @@ func TestComputed(t *testing.T) {
 		assert.Equal(t, 2, double.Read())
 
 		count.Write(2) // shouldn't propagate
+		assert.Equal(t, 2, double.Read())
 		count.Write(3)
+		assert.Equal(t, 6, double.Read())
 		count.Write(4) // shouldn't propagate
+		assert.Equal(t, 6, double.Read())
 
 		assert.Equal(t, []string{
 			"computing double",
