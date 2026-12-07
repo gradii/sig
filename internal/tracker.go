@@ -1,119 +1,134 @@
 package internal
 
-import (
-	"sync"
-)
-
 type Tracker struct {
-	mu sync.RWMutex
-
-	tracking bool
-
-	executingGID       int64     // to prevent cross-goroutine tracking issues
-	currentOwner       *Owner    // for lifecycle/cleanup tracking
-	currentComputation *Computed // for reactive dependency tracking
-}
-
-func NewTracker() *Tracker {
-	return &Tracker{
-		tracking: true,
-	}
+	rt *Runtime
 }
 
 func (t *Tracker) IsTracking() bool {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.tracking
+	st := t.rt.peekScope()
+	if st == nil {
+		return true
+	}
+	return st.untrackedDepth == 0
 }
 
 func (t *Tracker) CurrentOwner() *Owner {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.currentOwner
+	st := t.rt.peekScope()
+	if st == nil {
+		return nil
+	}
+	return st.currentOwner
 }
 
 func (t *Tracker) CurrentComputation() *Computed {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.currentComputation
+	st := t.rt.peekScope()
+	if st == nil {
+		return nil
+	}
+	return st.currentComputation
+}
+
+func (t *Tracker) IsComputing(node *Computed) bool {
+	if node == nil {
+		return false
+	}
+	st := t.rt.peekScope()
+	if st == nil {
+		return false
+	}
+	for _, active := range st.computingStack {
+		if active == node {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *Tracker) RunWithOwner(owner *Owner, fn func()) {
+	gid, st := t.rt.enterScope()
+	defer t.rt.leaveScope(gid)
 	defer owner.recover()
 
-	t.mu.Lock()
-	prev := t.currentOwner
-	t.currentOwner = owner
-
-	t.executingGID = getGID()
-	t.mu.Unlock()
-
+	prev := st.currentOwner
+	st.currentOwner = owner
 	defer func() {
-		t.mu.Lock()
-		t.currentOwner = prev
-		t.mu.Unlock()
+		st.currentOwner = prev
 	}()
 
 	fn()
 }
 
 func (t *Tracker) RunWithComputation(node *Computed, fn func()) {
+	gid, st := t.rt.enterScope()
+	defer t.rt.leaveScope(gid)
 	defer node.recover()
 
-	t.mu.Lock()
-	prevOwner := t.currentOwner
-	prevComputation := t.currentComputation
+	for _, active := range st.computingStack {
+		if active == node {
+			panic("sig: cyclic dependency detected")
+		}
+	}
 
-	t.currentOwner = node.Owner
-	t.currentComputation = node
+	prevOwner := st.currentOwner
+	prevComp := st.currentComputation
+	prevUntracked := st.untrackedDepth
 
-	t.executingGID = getGID()
-	t.mu.Unlock()
+	st.currentOwner = node.Owner
+	st.currentComputation = node
+	// Always enable tracking for a computation's body even if triggered inside an outer Untrack.
+	st.untrackedDepth = 0
+	st.computingStack = append(st.computingStack, node)
 
 	defer func() {
-		t.mu.Lock()
-		t.currentOwner = prevOwner
-		t.currentComputation = prevComputation
-		t.mu.Unlock()
+		last := len(st.computingStack) - 1
+		st.computingStack[last] = nil
+		st.computingStack = st.computingStack[:last]
+		st.currentOwner = prevOwner
+		st.currentComputation = prevComp
+		st.untrackedDepth = prevUntracked
 	}()
 
 	fn()
 }
 
 func (t *Tracker) RunUntracked(fn func()) {
-	t.mu.Lock()
-	prev := t.tracking
-	t.tracking = false
-	t.mu.Unlock()
+	gid, st := t.rt.enterScope()
+	defer t.rt.leaveScope(gid)
 
+	st.untrackedDepth++
 	defer func() {
-		t.mu.Lock()
-		t.tracking = prev
-		t.mu.Unlock()
+		st.untrackedDepth--
+	}()
+
+	fn()
+}
+
+// RunSuspended temporarily clears currentOwner and currentComputation so callbacks
+// such as OnSettled do not accidentally attach reads or cleanups to an enclosing computation.
+func (t *Tracker) RunSuspended(fn func()) {
+	st := t.rt.peekScope()
+	if st == nil || (st.currentOwner == nil && st.currentComputation == nil) {
+		fn()
+		return
+	}
+
+	prevOwner := st.currentOwner
+	prevComp := st.currentComputation
+	st.currentOwner = nil
+	st.currentComputation = nil
+	defer func() {
+		st.currentOwner = prevOwner
+		st.currentComputation = prevComp
 	}()
 
 	fn()
 }
 
 func (t *Tracker) Track(node *Signal) {
-	t.mu.RLock()
-	shouldTrack := t.shouldTrack(node)
-	comp := t.currentComputation
-	t.mu.RUnlock()
-
-	if shouldTrack {
-		comp.Link(comp, node)
+	st := t.rt.peekScope()
+	if st == nil || st.currentComputation == nil || st.untrackedDepth > 0 {
+		return
 	}
-}
-
-func (t *Tracker) shouldTrack(node *Signal) bool {
-	callerGID := getGID()
-
-	hasOwner := t.currentComputation != nil
-	isTracking := t.tracking
-	// make sure we're currently in the same goroutine as the computation
-	// to avoid cross-goroutine tracking issues
-	isSameGID := callerGID == t.executingGID
-
-	return hasOwner && isTracking && isSameGID
+	comp := st.currentComputation
+	comp.Link(comp, node)
 }

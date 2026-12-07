@@ -1,19 +1,25 @@
 package internal
 
 type Context struct {
+	rt           *Runtime
 	id           uint64
 	defaultValue any
 }
 
 func (r *Runtime) NewContext(defaultValue any) *Context {
 	return &Context{
+		rt:           r,
 		id:           newID(),
 		defaultValue: defaultValue,
 	}
 }
 
 func (c *Context) Value() any {
-	owner := GetRuntime().CurrentOwner()
+	return c.ValueIn(c.rt)
+}
+
+func (c *Context) ValueIn(r *Runtime) any {
+	owner := r.CurrentOwner()
 
 	for o := owner; o != nil; o = o.parent {
 		if val, ok := o.getContext(c.id); ok {
@@ -25,8 +31,15 @@ func (c *Context) Value() any {
 }
 
 func (c *Context) Set(value any) {
-	owner := GetRuntime().CurrentOwner()
+	c.SetIn(c.rt, value)
+}
 
+func (c *Context) SetIn(r *Runtime, value any) {
+	if r.isDisposed() {
+		return
+	}
+
+	owner := r.CurrentOwner()
 	if owner != nil {
 		owner.setContext(c.id, value)
 	}

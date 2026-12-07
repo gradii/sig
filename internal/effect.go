@@ -9,45 +9,98 @@ const (
 
 type Effect struct {
 	*Computed
-
-	typ EffectType
 }
 
 func (r *Runtime) NewEffect(typ EffectType, effect func()) *Effect {
-	var e *Effect
-
-	e = &Effect{
-		Computed: r.NewComputed(func(node *Computed) any {
+	sig := r.NewSignal(nil, ComparablePredicate)
+	c := &Computed{
+		Owner:      r.newOwner(true),
+		Signal:     sig,
+		isEffect:   true,
+		effectType: typ,
+		compute: func(node *Computed) any {
 			effect()
 			return nil
-		}),
-
-		typ: typ,
+		},
 	}
+	sig.computed = c
 
-	e.mu.Lock()
-	e.fn = e.run
-	e.mu.Unlock()
+	c.OnDispose(func() {
+		c.AddFlag(FlagDisposed)
+		r.removeFromHeap(c)
+		c.ClearDeps()
+	})
+
+	e := &Effect{Computed: c}
+
+	if !r.isDisposed() {
+		c.Owner.run.lock(r.singleThreaded)
+		c.runEffectLockedOwner()
+		c.Owner.run.unlock(r.singleThreaded)
+	}
 
 	return e
 }
 
-func (e *Effect) run() {
-	r := GetRuntime()
-
-	r.effectQueue.Enqueue(e.Type(), func() {
-		if e.HasFlag(FlagDisposed) {
-			return
-		}
-
-		r.tracker.RunWithComputation(e.Computed, e.Computed.run)
-	})
-
-	r.Schedule(false)
+func (e *Effect) Type() EffectType {
+	return e.effectType
 }
 
-func (e *Effect) Type() EffectType {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.typ
+func (c *Computed) scheduleEffectExecution() {
+	r := c.Owner.rt
+	c.Owner.run.lock(r.singleThreaded)
+	defer c.Owner.run.unlock(r.singleThreaded)
+
+	if r.isDisposed() || c.HasFlag(FlagDisposed) {
+		return
+	}
+
+	c.RemoveFlag(FlagDirty | FlagCheck)
+	c.DisposeChildren()
+	c.ClearDeps()
+
+	r.lock()
+	if !r.disposed && !c.HasFlag(FlagDisposed) && !c.inEffectQueue {
+		c.inEffectQueue = true
+		r.effectQueue.Enqueue(c.effectType, func() {
+			r.lock()
+			c.inEffectQueue = false
+			disposed := r.disposed || c.HasFlag(FlagDisposed)
+			r.unlock()
+			if disposed {
+				return
+			}
+
+			c.Owner.run.lock(r.singleThreaded)
+			defer c.Owner.run.unlock(r.singleThreaded)
+			c.runEffectLockedOwner()
+		})
+	}
+	r.unlock()
+}
+
+func (c *Computed) runEffectLockedOwner() {
+	r := c.Owner.rt
+	if r.isDisposed() || c.HasFlag(FlagDisposed) {
+		return
+	}
+
+	c.lock()
+	shouldCleanup := c.initialized
+	c.initialized = true
+	c.unlock()
+
+	r.tracker.RunWithComputation(c, func() {
+		if shouldCleanup {
+			r.tracker.RunUntracked(func() {
+				var firstUnhandled any
+				c.cleanupWith(&firstUnhandled)
+				c.ClearDeps()
+				if firstUnhandled != nil {
+					panic(firstUnhandled)
+				}
+			})
+		}
+		c.compute(c)
+	})
 }

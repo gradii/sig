@@ -2,31 +2,28 @@
 
 package internal
 
-import (
-	"bytes"
-	"runtime"
-	"strconv"
-	"sync"
-)
-
-var runtimes sync.Map
-
-func GetRuntime() *Runtime {
-	gid := getGID()
-
-	if r, ok := runtimes.Load(gid); ok {
-		return r.(*Runtime)
-	}
-
-	r := NewRuntime()
-	runtimes.Store(gid, r)
-	return r
-}
+import "runtime"
 
 func getGID() int64 {
-	var buf [64]byte
+	var buf [128]byte
 	n := runtime.Stack(buf[:], false)
-	idField := bytes.Fields(buf[:n])[1]
-	id, _ := strconv.ParseInt(string(idField), 10, 64)
+	const prefix = "goroutine "
+	if n <= len(prefix) {
+		panic("sig: failed to parse goroutine id from runtime.Stack")
+	}
+
+	var id int64
+	var digits int
+	for i := len(prefix); i < n; i++ {
+		b := buf[i]
+		if b < '0' || b > '9' {
+			break
+		}
+		id = id*10 + int64(b-'0')
+		digits++
+	}
+	if digits == 0 || id <= 0 {
+		panic("sig: invalid goroutine id parsed from runtime.Stack")
+	}
 	return id
 }

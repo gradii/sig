@@ -2,75 +2,80 @@ package internal
 
 import "sync"
 
-type NodeFlags int
+type NodeFlags uint8
 
 const (
 	FlagNone     NodeFlags = 0
-	FlagCheck    NodeFlags = 1 << 0 // node needs to be checked for updates
-	FlagDirty    NodeFlags = 1 << 1 // node is dirty and needs to be recomputed
-	FlagInHeap   NodeFlags = 1 << 2 // node is currently in heap for update scheduling
-	FlagDisposed NodeFlags = 1 << 3 // node has been disposed
+	FlagCheck    NodeFlags = 1 << 0 // transitive upstream changed; validate dep versions before recomputing
+	FlagDirty    NodeFlags = 1 << 1 // direct dependency changed; must recompute
+	FlagInHeap   NodeFlags = 1 << 2 // node is currently present in Runtime.heap
+	FlagDisposed NodeFlags = 1 << 3 // node has been permanently disposed
 )
 
 type ReactiveNode struct {
+	rt *Runtime
 	mu sync.RWMutex
 
-	// the node's state
-	flags NodeFlags
-
-	// the current height of the node in the priority graph
+	flags  NodeFlags
 	height int
-
-	// the clock tick at which the node was last updated
-	version Tick
 }
 
 func (r *Runtime) NewNode() *ReactiveNode {
-	return &ReactiveNode{}
+	return &ReactiveNode{rt: r}
 }
 
-// HasFlag checks if the given flag is set
+func (n *ReactiveNode) lock() {
+	if !n.rt.singleThreaded {
+		n.mu.Lock()
+	}
+}
+
+func (n *ReactiveNode) unlock() {
+	if !n.rt.singleThreaded {
+		n.mu.Unlock()
+	}
+}
+
+func (n *ReactiveNode) rlock() {
+	if !n.rt.singleThreaded {
+		n.mu.RLock()
+	}
+}
+
+func (n *ReactiveNode) runlock() {
+	if !n.rt.singleThreaded {
+		n.mu.RUnlock()
+	}
+}
+
 func (n *ReactiveNode) HasFlag(flag NodeFlags) bool {
-	n.mu.RLock()
-	defer n.mu.RUnlock()
-	return n.flags&flag != 0
+	n.rlock()
+	has := n.flags&flag != 0
+	n.runlock()
+	return has
 }
 
-// AddFlag adds the given flag
 func (n *ReactiveNode) AddFlag(flag NodeFlags) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.lock()
 	n.flags |= flag
+	n.unlock()
 }
 
-// RemoveFlag removes the given flag
 func (n *ReactiveNode) RemoveFlag(flag NodeFlags) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.lock()
 	n.flags &^= flag
-}
-
-// SetFlags sets the flags to exact value
-func (n *ReactiveNode) SetFlags(flags NodeFlags) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.flags = flags
-}
-
-func (n *ReactiveNode) SetVersion(t Tick) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.version = t
+	n.unlock()
 }
 
 func (n *ReactiveNode) GetHeight() int {
-	n.mu.RLock()
-	defer n.mu.RUnlock()
-	return n.height
+	n.rlock()
+	h := n.height
+	n.runlock()
+	return h
 }
 
 func (n *ReactiveNode) SetHeight(h int) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.lock()
 	n.height = h
+	n.unlock()
 }

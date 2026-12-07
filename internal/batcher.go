@@ -1,35 +1,26 @@
 package internal
 
-type Batcher struct {
-	// each nested batch increases the depth by 1
-	// if depth > 0, updates are queued until the outermost batch is complete
-	depth int
+func (r *Runtime) IsBatching() bool {
+	st := r.peekScope()
+	return st != nil && st.batchDepth > 0
 }
 
-func NewBatcher() *Batcher {
-	return &Batcher{
-		depth: 0,
+func (r *Runtime) NewBatch(fn func()) {
+	if r.isDisposed() {
+		return
 	}
-}
 
-func (b *Batcher) IsBatching() bool {
-	return b.depth > 0
-}
+	gid, st := r.enterScope()
+	defer r.leaveScope(gid)
 
-func (b *Batcher) Batch(fn, onComplete func()) {
-	b.depth++
+	st.batchDepth++
 	defer func() {
-		b.depth--
-		if b.depth == 0 && onComplete != nil {
-			onComplete()
+		st.batchDepth--
+		if st.batchDepth == 0 && st.batchDirty {
+			st.batchDirty = false
+			r.Schedule(true)
 		}
 	}()
 
 	fn()
-}
-
-func (r *Runtime) NewBatch(fn func()) {
-	r.batcher.Batch(fn, func() {
-		r.Schedule(true)
-	})
 }
