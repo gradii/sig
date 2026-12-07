@@ -9,7 +9,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/AnatoleLucet/sig/internal"
+	"github.com/gradii/sig/internal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

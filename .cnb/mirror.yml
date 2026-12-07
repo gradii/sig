@@ -1,0 +1,25 @@
+# Publishing pipelines for github.com/gradii/sig. The main branch is the
+# only branch that leaves this repository, and version tags travel with it:
+# a push to main publishes the branch plus the eligible version tags the
+# repository holds, and a v* tag push publishes that tag immediately.
+main:
+  push:
+    - name: mirror-to-github
+      docker:
+        image: golang:1.27
+      imports:
+        - https://cnb.cool/gradii/secret/-/blob/main/deploy-github/gradii.yml
+      stages:
+        - name: mirror main and version tags to github
+          script: bash .cnb/mirror-github.sh branch
+
+"v*":
+  tag_push:
+    - name: mirror-tag-to-github
+      docker:
+        image: golang:1.27
+      imports:
+        - https://cnb.cool/gradii/secret/-/blob/main/deploy-github/gradii.yml
+      stages:
+        - name: mirror the pushed tag to github
+          script: bash .cnb/mirror-github.sh tag

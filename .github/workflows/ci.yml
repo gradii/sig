@@ -1,3 +1,6 @@
+# The same test stages live in .cnb/test.yml and share .cnb/ci.sh so GitHub
+# Actions and CNB run identical vet, unit/race, WASM, and build checks.
+
 name: CI
 
 on:
@@ -6,48 +9,65 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   vet:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
-        go-version: ["1.23", "1.24", "1.25", "stable"]
+        go-version: ["1.27"]
     steps:
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go-version }}
-      - uses: actions/checkout@v4
-      - name: Vet
-        run: go vet ./...
+      - name: Vet and verify go.mod tidiness
+        run: bash .cnb/ci.sh vet
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       matrix:
-        go-version: ["1.23", "1.24", "1.25", "stable"]
+        go-version: ["1.27"]
     steps:
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go-version }}
-      - name: Install chrome
-        uses: browser-actions/setup-chrome@latest
-      - name: Install dep
-        run: go install github.com/agnivade/wasmbrowsertest@latest
-      - name: Setup wasmexec
-        run: mv $(go env GOPATH)/bin/wasmbrowsertest $(go env GOPATH)/bin/go_js_wasm_exec
-      - uses: actions/checkout@v4
-      - name: Test
-        run: ./test.sh ./...
+      - name: Run standard and race tests
+        run: bash .cnb/ci.sh test
+
+  wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        go-version: ["1.27"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go-version }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run WebAssembly tests (GOOS=js GOARCH=wasm)
+        run: bash .cnb/ci.sh wasm
 
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
-        go-version: ["1.23", "1.24", "1.25", "stable"]
+        go-version: ["1.27"]
     steps:
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go-version }}
-      - uses: actions/checkout@v4
-      - name: Build
-        run: go build -v ./...
+      - name: Build native, WebAssembly, and examples
+        run: bash .cnb/ci.sh build

@@ -1,6 +1,6 @@
 package sig
 
-import "github.com/AnatoleLucet/sig/internal"
+import "github.com/gradii/sig/internal"
 
 func as[T any](v any) T {
 	if v == nil {

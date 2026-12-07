@@ -5,7 +5,7 @@ package main
 import (
 	"syscall/js"
 
-	"github.com/AnatoleLucet/sig"
+	"github.com/gradii/sig"
 )
 
 func main() {

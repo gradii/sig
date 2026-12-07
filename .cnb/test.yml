@@ -1,0 +1,98 @@
+# Port of the GitHub CI workflow (.github/workflows/ci.yml).
+# Both GitHub Actions and CNB execute the exact same .cnb/ci.sh stages in parallel:
+#   Vet   go vet and go mod tidy -diff
+#   Test  standard and -race test suites
+#   Wasm  GOOS=js GOARCH=wasm tests via Node + go_js_wasm_exec
+#   Build native, WebAssembly package, and examples/browser-counter builds
+
+# Counterpart of actions/setup-go cache. Pushes to main update it; pull requests
+# only read it so untrusted PR code cannot poison the cache.
+.go-cache: &go-cache
+  - main:/go/pkg/mod:copy-on-write
+  - main:/root/.cache/go-build:copy-on-write
+
+.go-cache-read-only: &go-cache-read-only
+  - main:/go/pkg/mod:copy-on-write-read-only
+  - main:/root/.cache/go-build:copy-on-write-read-only
+
+.go: &go
+  runner:
+    tags: cnb:arch:amd64
+  env:
+    # proxy.golang.org may be unreachable from CNB runners in China, so module
+    # downloads use multiple mirrors ahead of direct as mutual fallbacks.
+    GOPROXY: https://mirrors.cloud.tencent.com/go/,https://goproxy.cn,https://goproxy.io,direct
+
+.vet: &vet
+  <<: *go
+  stages:
+    - name: vet and verify go.mod tidiness
+      timeout: 15m
+      script: bash .cnb/ci.sh vet
+
+.test: &test
+  <<: *go
+  stages:
+    - name: run standard and race tests
+      timeout: 20m
+      script: bash .cnb/ci.sh test
+
+.wasm: &wasm
+  <<: *go
+  stages:
+    - name: run WebAssembly tests (GOOS=js GOARCH=wasm)
+      timeout: 20m
+      script: bash .cnb/ci.sh wasm
+
+.build: &build
+  <<: *go
+  stages:
+    - name: build native, WebAssembly, and examples
+      timeout: 15m
+      script: bash .cnb/ci.sh build
+
+main:
+  push:
+    - name: Vet (go 1.27)
+      <<: *vet
+      docker:
+        image: golang:1.27
+        volumes: *go-cache
+    - name: Test (go 1.27)
+      <<: *test
+      docker:
+        image: golang:1.27
+        volumes: *go-cache
+    - name: Wasm (go 1.27)
+      <<: *wasm
+      docker:
+        image: golang:1.27
+        volumes: *go-cache
+    - name: Build (go 1.27)
+      <<: *build
+      docker:
+        image: golang:1.27
+        volumes: *go-cache
+
+"**":
+  pull_request:
+    - name: Vet (go 1.27)
+      <<: *vet
+      docker:
+        image: golang:1.27
+        volumes: *go-cache-read-only
+    - name: Test (go 1.27)
+      <<: *test
+      docker:
+        image: golang:1.27
+        volumes: *go-cache-read-only
+    - name: Wasm (go 1.27)
+      <<: *wasm
+      docker:
+        image: golang:1.27
+        volumes: *go-cache-read-only
+    - name: Build (go 1.27)
+      <<: *build
+      docker:
+        image: golang:1.27
+        volumes: *go-cache-read-only

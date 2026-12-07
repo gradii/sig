@@ -7,7 +7,7 @@ import (
 	"testing"
 	"weak"
 
-	"github.com/AnatoleLucet/sig/internal"
+	"github.com/gradii/sig/internal"
 	"github.com/stretchr/testify/assert"
 )
 
